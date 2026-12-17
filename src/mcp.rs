@@ -3082,6 +3082,10 @@ mod tests {
             keys: vec![host_key],
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            // 窗口设为 48 KiB（小于 Windows 环回默认 64 KiB TCP 发送缓冲），避免双端 russh::flush_or_timeout 同步写满环回缓冲互锁，
+            // 同时令 3 MiB 流式 stdin 真实触发 64 轮完整 SSH 窗口耗尽与重调循环
+            window_size: 48 * 1024,
+            maximum_packet_size: 16 * 1024,
             ..Default::default()
         });
         let accept_count = Arc::new(AtomicUsize::new(0));
@@ -3192,6 +3196,10 @@ mod tests {
             keys: vec![host_key],
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            // 窗口设为 48 KiB（小于 Windows 环回默认 64 KiB TCP 发送缓冲），避免双端 russh::flush_or_timeout 同步写满环回缓冲互锁，
+            // 同时令 3 MiB 流式 stdin 真实触发 64 轮完整 SSH 窗口耗尽与重调循环
+            window_size: 48 * 1024,
+            maximum_packet_size: 16 * 1024,
             ..Default::default()
         });
         let accept_count = Arc::new(AtomicUsize::new(0));
@@ -3295,6 +3303,10 @@ mod tests {
             keys: vec![host_key],
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            // 窗口设为 48 KiB（小于 Windows 环回默认 64 KiB TCP 发送缓冲），避免双端 russh::flush_or_timeout 同步写满环回缓冲互锁，
+            // 同时令 3 MiB 流式 stdin 真实触发 64 轮完整 SSH 窗口耗尽与重调循环
+            window_size: 48 * 1024,
+            maximum_packet_size: 16 * 1024,
             ..Default::default()
         });
         let fs_map = Arc::new(MockSftpFs::default());
@@ -3660,6 +3672,10 @@ mod tests {
             keys: vec![host_key],
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            // 窗口设为 48 KiB（小于 Windows 环回默认 64 KiB TCP 发送缓冲），避免双端 russh::flush_or_timeout 同步写满环回缓冲互锁，
+            // 同时令 3 MiB 流式 stdin 真实触发 64 轮完整 SSH 窗口耗尽与重调循环
+            window_size: 48 * 1024,
+            maximum_packet_size: 16 * 1024,
             ..Default::default()
         });
         let fs_map = Arc::new(MockSftpFs::default());
@@ -3737,7 +3753,7 @@ mod tests {
                     "codename": "duplex-node",
                     "command": "stream_echo",
                     "stdin": big_stdin,
-                    "timeout_secs": 15
+                    "timeout_secs": 30
                 }),
             )
             .await;
