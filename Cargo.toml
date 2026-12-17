@@ -1,6 +1,6 @@
 [package]
 name = "agent-gate"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.91"
 build = "build.rs"

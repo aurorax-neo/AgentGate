@@ -4,6 +4,11 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-17
+
+### 🐛 Bug Fixes
+- **修复确认弹窗目标标签竖排坍缩异常**：移除 `render_confirm_modal` 水平 `flex()` 容器内 `max_w_full().min_w_0().overflow_hidden()` 触发的 GPUI/Taffy `min-content` 坍缩问题，将标题、目标条与说明框统一改为整行 `w_full().whitespace_normal()` 布局，确保长标题、全局 MCP 复制确认弹窗及批量操作目标标签均正常横向展示并自然换行
+
 ## [0.2.0] - 2026-12-17
 
 ### 🚀 Features
