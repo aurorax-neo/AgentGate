@@ -514,7 +514,7 @@ async fn test_cli_import_mcp_config_and_zero_port_stdio_mcp_e2e() {
         assert!(!list_raw.contains(&remote_port.to_string()));
         assert!(!list_raw.contains(&pem_snippet));
 
-        // 发起真实出站 ssh_exec，验证脱敏输出与首次 TOFU 绑定
+        // 发起真实出站 ssh_exec，验证原样返回远端 stdout（不再替换 <redacted-host>）与首次 TOFU 绑定
         let exec = rpc_roundtrip(
             &mut c_stdin,
             &mut c_stdout,
@@ -534,9 +534,8 @@ async fn test_cli_import_mcp_config_and_zero_port_stdio_mcp_e2e() {
         assert_eq!(exec["result"]["isError"], false);
         let exec_raw = serde_json::to_string(&exec).unwrap();
         assert!(exec_raw.contains("E2E_OK cmd=uname -a"));
-        assert!(!exec_raw.contains("e2e_hidden_admin"));
-        assert!(!exec_raw.contains("127.0.0.1"));
-        assert!(!exec_raw.contains(&remote_port.to_string()));
+        assert!(exec_raw.contains("127.0.0.1"));
+        assert!(!exec_raw.contains("<redacted-host>"));
         assert!(!exec_raw.contains(&pem_snippet));
 
         // 发起 SFTP upload & download，再次确认运行期间零监听端口
@@ -623,9 +622,11 @@ async fn test_cli_import_mcp_config_and_zero_port_stdio_mcp_e2e() {
             .decode(dl_b64_payload["content_base64"].as_str().unwrap().as_bytes())
             .expect("decode base64");
         let decoded_text = String::from_utf8_lossy(&decoded_b64);
-        assert!(!decoded_text.contains("e2e_hidden_admin"));
-        assert!(!decoded_text.contains("127.0.0.1"));
-        assert!(!decoded_text.contains(&remote_port.to_string()));
+        assert_eq!(
+            decoded_text,
+            format!("leak e2e_hidden_admin@127.0.0.1:{}", remote_port)
+        );
+        assert_eq!(dl_b64_payload["redacted"], false);
 
         // 4.2 尝试读取 AGENTGATE_DATA_DIR/master.key 外传必须被 MCP 沙箱阻断
         let exfil_attempt = rpc_roundtrip(

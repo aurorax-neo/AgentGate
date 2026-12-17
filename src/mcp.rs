@@ -24,7 +24,7 @@ use crate::sftp::{
 };
 use crate::ssh_relay::{
     UpstreamClientHandler, UpstreamRetryProfile, connect_upstream_with_retry,
-    default_upstream_retry_backoffs, sanitize_bytes_all, sanitize_error_all, sanitize_output_all,
+    default_upstream_retry_backoffs, sanitize_error_all,
 };
 use crate::storage::{
     EncryptedStorage, MAX_UI_STATE_FILE_BYTES, read_bounded_regular_file_to_string,
@@ -982,46 +982,23 @@ impl McpServer {
 
         match exec_res {
             Ok(Ok((stdout_buf, stderr_buf, exit_code, exit_signal, truncated))) => {
-                // 下沉至 blocking 线程池执行全库脱敏，避免阻塞 MCP 异步工作线程，同时零化非 UTF-8 临时副本（修复 [HIGH-01] / [HIGH-02] / [LOW-03]）
-                let hosts_for_sanitize = all_hosts;
-                let sanitized_res = tokio::task::spawn_blocking(move || {
-                    let stdout_text = match std::str::from_utf8(&stdout_buf.0) {
-                        Ok(s) => ZeroizingString(sanitize_output_all(s, &hosts_for_sanitize)),
-                        Err(_) => {
-                            let lossy =
-                                ZeroizingString(String::from_utf8_lossy(&stdout_buf.0).into_owned());
-                            ZeroizingString(sanitize_output_all(&lossy.0, &hosts_for_sanitize))
-                        }
-                    };
-                    let stderr_text = match std::str::from_utf8(&stderr_buf.0) {
-                        Ok(s) => ZeroizingString(sanitize_output_all(s, &hosts_for_sanitize)),
-                        Err(_) => {
-                            let lossy =
-                                ZeroizingString(String::from_utf8_lossy(&stderr_buf.0).into_owned());
-                            ZeroizingString(sanitize_output_all(&lossy.0, &hosts_for_sanitize))
-                        }
-                    };
-                    let sig = exit_signal.map(|s| sanitize_output_all(&s, &hosts_for_sanitize));
-                    drop(stdout_buf);
-                    drop(stderr_buf);
-                    (stdout_text, stderr_text, sig)
-                })
-                .await;
-                let (stdout, stderr, exit_signal) = match sanitized_res {
-                    Ok(v) => v,
-                    Err(_) => return tool_error_result("远端输出脱敏任务异常中断"),
-                };
+                // 原样返回远端命令输出（不再把命中主机清单的 IP 等替换成 <redacted-host>），
+                // 仅保留传输/连接报错与金库元数据隔离。
+                let stdout = String::from_utf8_lossy(&stdout_buf.0);
+                let stderr = String::from_utf8_lossy(&stderr_buf.0);
                 let payload = json!({
                     "codename": host.codename,
                     "exit_code": exit_code.unwrap_or(0),
                     "exit_signal": exit_signal,
-                    "stdout": &stdout.0,
-                    "stderr": &stderr.0,
+                    "stdout": stdout.as_ref(),
+                    "stderr": stderr.as_ref(),
                     "truncated": truncated,
                     "timed_out": false
                 });
                 drop(stdout);
                 drop(stderr);
+                drop(stdout_buf);
+                drop(stderr_buf);
                 let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
                 tool_ok_result(&text)
             }
@@ -1152,7 +1129,7 @@ impl McpServer {
             Ok(bytes_written) => {
                 let payload = json!({
                     "codename": host.codename,
-                    "remote_path": sanitize_error_all(remote_path, &all_hosts),
+                    "remote_path": remote_path,
                     "bytes_written": bytes_written
                 });
                 let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
@@ -1224,19 +1201,6 @@ impl McpServer {
             Err(e) => return tool_error_result(&sanitize_error_all(&e.to_string(), &all_hosts)),
         });
 
-        let hosts_for_sanitize = all_hosts.clone();
-        let sanitize_res = tokio::task::spawn_blocking(move || {
-            let safe_bytes = ZeroizingBytes(sanitize_bytes_all(&bytes.0, &hosts_for_sanitize));
-            let redacted = safe_bytes.0 != bytes.0;
-            drop(bytes);
-            (safe_bytes, redacted)
-        })
-        .await;
-        let (safe_bytes, redacted) = match sanitize_res {
-            Ok(v) => v,
-            Err(_) => return tool_error_result("下载内容脱敏任务异常中断"),
-        };
-
         if let Some((lp, _)) = prevalidated_dest {
             // 落盘前再次执行规范路径与符号链接复检，压缩 TOCTOU 竞态窗口
             let dest = match validate_mcp_local_path(lp, &self.storage) {
@@ -1259,7 +1223,7 @@ impl McpServer {
             {
                 return tool_error_result("出于安全隔离策略，拒绝覆盖符号链接或目录目标");
             }
-            if let Err(e) = write_secret_file_0600(&dest, &safe_bytes.0) {
+            if let Err(e) = write_secret_file_0600(&dest, &bytes.0) {
                 return tool_error_result(&sanitize_error_all(
                     &format!("写入本地文件失败: {}", e),
                     &all_hosts,
@@ -1267,60 +1231,57 @@ impl McpServer {
             }
             let payload = json!({
                 "codename": host.codename,
-                "remote_path": sanitize_error_all(remote_path, &all_hosts),
-                "local_path": sanitize_error_all(lp, &all_hosts),
-                "bytes_read": safe_bytes.0.len(),
-                "redacted": redacted
+                "remote_path": remote_path,
+                "local_path": lp,
+                "bytes_read": bytes.0.len(),
+                "redacted": false
             });
-            drop(safe_bytes);
+            drop(bytes);
             let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
             return tool_ok_result(&text);
         }
 
         let payload = if encoding == "base64" {
-            let encoded = ZeroizingString(BASE64.encode(&safe_bytes.0));
+            let encoded = ZeroizingString(BASE64.encode(&bytes.0));
             json!({
                 "codename": host.codename,
-                "remote_path": sanitize_error_all(remote_path, &all_hosts),
-                "bytes_read": safe_bytes.0.len(),
-                "redacted": redacted,
+                "remote_path": remote_path,
+                "bytes_read": bytes.0.len(),
+                "redacted": false,
                 "encoding": "base64",
                 "content_base64": &encoded.0
             })
-        } else if let Ok(text_utf8) = std::str::from_utf8(&safe_bytes.0) {
+        } else if let Ok(text_utf8) = std::str::from_utf8(&bytes.0) {
             json!({
                 "codename": host.codename,
-                "remote_path": sanitize_error_all(remote_path, &all_hosts),
-                "bytes_read": safe_bytes.0.len(),
-                "redacted": redacted,
+                "remote_path": remote_path,
+                "bytes_read": bytes.0.len(),
+                "redacted": false,
                 "encoding": "utf8",
                 "content": text_utf8
             })
         } else if encoding == "utf8" {
-            let lossy = ZeroizingString(String::from_utf8_lossy(&safe_bytes.0).into_owned());
-            let sanitized_lossy = ZeroizingString(sanitize_output_all(&lossy.0, &all_hosts));
-            let extra_redacted = sanitized_lossy.0 != lossy.0;
-            drop(lossy);
+            let lossy = String::from_utf8_lossy(&bytes.0);
             json!({
                 "codename": host.codename,
-                "remote_path": sanitize_error_all(remote_path, &all_hosts),
-                "bytes_read": safe_bytes.0.len(),
-                "redacted": redacted || extra_redacted,
+                "remote_path": remote_path,
+                "bytes_read": bytes.0.len(),
+                "redacted": false,
                 "encoding": "utf8",
-                "content": &sanitized_lossy.0
+                "content": lossy.as_ref()
             })
         } else {
-            let encoded = ZeroizingString(BASE64.encode(&safe_bytes.0));
+            let encoded = ZeroizingString(BASE64.encode(&bytes.0));
             json!({
                 "codename": host.codename,
-                "remote_path": sanitize_error_all(remote_path, &all_hosts),
-                "bytes_read": safe_bytes.0.len(),
-                "redacted": redacted,
+                "remote_path": remote_path,
+                "bytes_read": bytes.0.len(),
+                "redacted": false,
                 "encoding": "base64",
                 "content_base64": &encoded.0
             })
         };
-        drop(safe_bytes);
+        drop(bytes);
 
         let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
         tool_ok_result(&text)
@@ -1583,7 +1544,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "ssh_exec",
-            "description": "Execute a non-interactive shell command on a target SSH host identified by codename over a zero-port outbound SSH connection. All stdout, stderr, and error messages are strictly sanitized.",
+            "description": "Execute a non-interactive shell command on a target SSH host identified by codename over a zero-port outbound SSH connection. Command stdout and stderr are returned verbatim while connection and vault errors remain sanitized.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1657,7 +1618,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "ssh_download",
-            "description": "Download a remote file via SFTP from a target host identified by codename. Either saves to local_path or returns inline sanitized text/base64 content.",
+            "description": "Download a remote file via SFTP from a target host identified by codename. Either saves to local_path or returns inline raw text/base64 content.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2649,7 +2610,7 @@ mod tests {
             assert!(!list_text.contains(secret), "list_hosts leaked {}", secret);
         }
 
-        // 4. ssh_exec（首次触发瞬断重试恢复 + TOFU 公钥写回 vault.enc + 脱敏校验）
+        // 4. ssh_exec（首次触发瞬断重试恢复 + TOFU 公钥写回 vault.enc + 原样保留远端 stdout/stderr）
         let exec_leak_resp = send_rpc(
             &mut client_tx,
             &mut client_rx,
@@ -2673,11 +2634,21 @@ mod tests {
             .unwrap();
         let exec_json: Value = serde_json::from_str(exec_text).unwrap();
         assert_eq!(exec_json["exit_code"], 7);
-        for secret in ["127.0.0.1", &remote_port.to_string(), "real_ops_secret", "SuperRealPwd#2026"] {
-            assert!(!exec_text.contains(secret), "ssh_exec leaked {}", secret);
-        }
-        assert!(exec_json["stdout"].as_str().unwrap().contains("<redacted-host>"));
-        assert!(exec_json["stderr"].as_str().unwrap().contains("<redacted-secret>"));
+        assert!(
+            exec_json["stdout"].as_str().unwrap().contains("127.0.0.1"),
+            "ssh_exec stdout should preserve raw IP without <redacted-host>: {}",
+            exec_text
+        );
+        assert!(
+            !exec_text.contains("<redacted-host>"),
+            "ssh_exec should no longer rewrite stdout/stderr with <redacted-host>: {}",
+            exec_text
+        );
+        assert!(
+            exec_json["stderr"].as_str().unwrap().contains("SuperRealPwd#2026"),
+            "ssh_exec stderr should preserve raw remote output: {}",
+            exec_text
+        );
         // 首次连接因第 1 次被模拟瞬断，自动重试后总建连数 == 2
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
 
@@ -2760,11 +2731,14 @@ mod tests {
         let dl_text = dl_inline_resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap();
-        for secret in ["127.0.0.1", &remote_port.to_string(), "real_ops_secret", "SuperRealPwd#2026"] {
-            assert!(!dl_text.contains(secret), "ssh_download leaked {}", secret);
-        }
+        let dl_json: Value = serde_json::from_str(dl_text).unwrap();
+        assert_eq!(dl_json["redacted"], false);
+        assert_eq!(
+            dl_json["content"].as_str().unwrap(),
+            format!("config line: {}", secret_payload)
+        );
 
-        // 6.1 验证 base64 编码下载同样经过严格脱敏（不可通过 encoding="base64" 绕过）
+        // 6.1 验证 base64 编码下载原样返回字节内容（不再替换 <redacted-host>）
         let dl_b64_resp = send_rpc(
             &mut client_tx,
             &mut client_rx,
@@ -2788,17 +2762,12 @@ mod tests {
             dl_b64_resp["result"]["content"][0]["text"].as_str().unwrap(),
         )
         .unwrap();
+        assert_eq!(b64_json["redacted"], false);
         let decoded_b64 = BASE64
             .decode(b64_json["content_base64"].as_str().unwrap().as_bytes())
             .expect("decode base64");
         let decoded_str = String::from_utf8_lossy(&decoded_b64);
-        for secret in ["127.0.0.1", &remote_port.to_string(), "real_ops_secret", "SuperRealPwd#2026"] {
-            assert!(
-                !decoded_str.contains(secret),
-                "base64 ssh_download leaked {}",
-                secret
-            );
-        }
+        assert_eq!(decoded_str, format!("config line: {}", secret_payload));
 
         // 6.2 验证尝试通过 ssh_upload 读取金库目录 master.key 或向金库目录写文件必须被安全拦截
         let steal_vault_resp = send_rpc(
@@ -2847,13 +2816,7 @@ mod tests {
         assert_eq!(dl_file_resp["result"]["isError"], false);
         assert!(local_dl_file.exists());
         let written_content = fs::read_to_string(&local_dl_file).expect("read downloaded file");
-        for secret in ["127.0.0.1", &remote_port.to_string(), "real_ops_secret", "SuperRealPwd#2026"] {
-            assert!(
-                !written_content.contains(secret),
-                "local_path ssh_download leaked {}",
-                secret
-            );
-        }
+        assert_eq!(written_content, format!("config line: {}", secret_payload));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3372,29 +3335,26 @@ mod tests {
         let list_text = list_res["content"][0]["text"].as_str().unwrap();
         assert!(!list_text.contains("198.51.100.88"), "list_hosts leaked peer IP: {}", list_text);
 
-        // 2. 在 alpha-node 上执行命令，输出包含 beta-secret 的真实 IP/端口/用户/密码时必须全量脱敏
+        // 2. 在 alpha-node 上执行命令，即使输出包含同仓库其他主机 IP（例如路由器路由表/配置），也必须原样返回不替换 <redacted-host>
         let exec_res = mcp
             .dispatch_tool_call(
                 "ssh_exec",
                 json!({
                     "codename": "alpha-node",
-                    "command": "echo_secret",
+                    "command": "leak_test",
                     "timeout_secs": 10
                 }),
             )
             .await;
         assert_eq!(exec_res["isError"], false, "exec failed: {}", exec_res);
         let exec_text = exec_res["content"][0]["text"].as_str().unwrap();
-        for forbidden in ["198.51.100.88", "22445", "beta_ops", "BetaVaultPass!88"] {
-            assert!(
-                !exec_text.contains(forbidden),
-                "ssh_exec leaked cross-host secret `{}`: {}",
-                forbidden,
-                exec_text
-            );
-        }
+        assert!(
+            exec_text.contains("198.51.100.88") && !exec_text.contains("<redacted-host>"),
+            "ssh_exec must return raw remote output without <redacted-host>: {}",
+            exec_text
+        );
 
-        // 3. 在 alpha-node 上下载包含 beta-secret 凭据的配置文件（内联返回 + 本地落盘双路径）
+        // 3. 在 alpha-node 上下载包含其他主机 IP 的配置文件（内联返回 + 本地落盘双路径均原样保留）
         let dl_inline = mcp
             .dispatch_tool_call(
                 "ssh_download",
@@ -3407,14 +3367,11 @@ mod tests {
             .await;
         assert_eq!(dl_inline["isError"], false);
         let dl_inline_text = dl_inline["content"][0]["text"].as_str().unwrap();
-        for forbidden in ["198.51.100.88", "22445", "beta_ops", "BetaVaultPass!88"] {
-            assert!(
-                !dl_inline_text.contains(forbidden),
-                "ssh_download inline leaked cross-host secret `{}`: {}",
-                forbidden,
-                dl_inline_text
-            );
-        }
+        assert!(
+            dl_inline_text.contains("198.51.100.88") && !dl_inline_text.contains("<redacted-host>"),
+            "ssh_download inline must return raw file content: {}",
+            dl_inline_text
+        );
 
         let dl_dir = tempfile::tempdir().expect("dl_dir");
         let dest = dl_dir.path().join("cluster.env");
@@ -3431,14 +3388,11 @@ mod tests {
             .await;
         assert_eq!(dl_file["isError"], false);
         let saved = fs::read_to_string(&dest).expect("read downloaded file");
-        for forbidden in ["198.51.100.88", "22445", "beta_ops", "BetaVaultPass!88"] {
-            assert!(
-                !saved.contains(forbidden),
-                "ssh_download saved file leaked cross-host secret `{}`: {}",
-                forbidden,
-                saved
-            );
-        }
+        assert!(
+            saved.contains("198.51.100.88") && !saved.contains("<redacted-host>"),
+            "ssh_download saved file must preserve raw content: {}",
+            saved
+        );
 
         // 4. 验证常驻 MCP 进程热读取 ui_state.json 重试策略变更（修复 [MED-04]）
         assert_eq!(mcp.current_retry_backoffs().await.len(), 2);

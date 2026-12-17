@@ -7337,7 +7337,7 @@ impl AgentGateWorkbench {
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             .child(
                 div()
-                    .w(px(480.))
+                    .w(px(520.))
                     .max_w_full()
                     .p(px(24.))
                     .rounded(px(12.))
@@ -7349,16 +7349,21 @@ impl AgentGateWorkbench {
                         theme.border_focus
                     })
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap_2()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme.text_primary)
@@ -7366,25 +7371,37 @@ impl AgentGateWorkbench {
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .bg(if is_destructive {
-                                        theme.danger_soft
-                                    } else {
-                                        theme.accent_soft
-                                    })
-                                    .text_color(if is_destructive {
-                                        theme.danger
-                                    } else {
-                                        theme.accent_hover
-                                    })
-                                    .text_size(px(12.))
-                                    .child(format!("目标: [{}]", action.codename())),
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(5.))
+                                            .bg(if is_destructive {
+                                                theme.danger_soft
+                                            } else {
+                                                theme.accent_soft
+                                            })
+                                            .text_color(if is_destructive {
+                                                theme.danger
+                                            } else {
+                                                theme.accent_hover
+                                            })
+                                            .text_size(px(12.))
+                                            .overflow_hidden()
+                                            .child(format!("目标: [{}]", action.codename())),
+                                    ),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .p_3p5()
                             .rounded(px(7.))
                             .bg(theme.bg_code)
