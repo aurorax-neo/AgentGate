@@ -2313,13 +2313,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
+    enum MockExecStdinMode {
+        Buffer(Vec<u8>),
+        StreamEcho(tokio::sync::mpsc::UnboundedSender<Bytes>),
+    }
+
     struct McpMockRemoteServer {
         expected_user: String,
         expected_password: String,
         secret_in_output: String,
         fs: Arc<MockSftpFs>,
         sftp_states: HashMap<ChannelId, MockSftpChannelState>,
-        exec_stdin_channels: HashMap<ChannelId, (String, Vec<u8>)>,
+        exec_stdin_channels: HashMap<ChannelId, MockExecStdinMode>,
     }
 
     impl server::Handler for McpMockRemoteServer {
@@ -2353,8 +2358,26 @@ mod tests {
             let cmd = String::from_utf8_lossy(data).trim().to_string();
             let _ = session.channel_success(channel);
             let handle = session.handle();
-            if cmd == "cat_stdin" || cmd == "stream_echo" {
-                self.exec_stdin_channels.insert(channel, (cmd, Vec::new()));
+            if cmd == "cat_stdin" {
+                self.exec_stdin_channels
+                    .insert(channel, MockExecStdinMode::Buffer(Vec::new()));
+                return Ok(());
+            }
+            if cmd == "stream_echo" {
+                // 使用独立异步回写任务避免在 russh::server::Handler::data 回调内重入 await session.handle().data 触发事件循环自死锁
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+                self.exec_stdin_channels
+                    .insert(channel, MockExecStdinMode::StreamEcho(tx));
+                tokio::spawn(async move {
+                    while let Some(chunk) = rx.recv().await {
+                        if handle.data(channel, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
                 return Ok(());
             }
             if cmd == "sleep_slow" {
@@ -2414,15 +2437,15 @@ mod tests {
                 }
                 return Ok(());
             }
-            if let Some((mode, buf)) = self.exec_stdin_channels.get_mut(&channel) {
-                if mode == "stream_echo" {
-                    // 模拟流式过滤命令（cat/jq/gzip）：边收 stdin 边立即向 stdout 写回，测试全双工防死锁（[MED-01]）
-                    let _ = session
-                        .handle()
-                        .data(channel, Bytes::copy_from_slice(data))
-                        .await;
-                } else {
-                    buf.extend_from_slice(data);
+            if let Some(mode) = self.exec_stdin_channels.get_mut(&channel) {
+                match mode {
+                    MockExecStdinMode::StreamEcho(tx) => {
+                        // 模拟流式过滤命令（cat/jq/gzip）：非阻塞入队由独立任务边收边回写 stdout，测试客户端全双工防死锁
+                        let _ = tx.send(Bytes::copy_from_slice(data));
+                    }
+                    MockExecStdinMode::Buffer(buf) => {
+                        buf.extend_from_slice(data);
+                    }
                 }
             }
             Ok(())
@@ -2433,16 +2456,22 @@ mod tests {
             channel: ChannelId,
             session: &mut ServerSession,
         ) -> Result<(), Self::Error> {
-            if let Some((mode, buf)) = self.exec_stdin_channels.remove(&channel) {
-                let handle = session.handle();
-                if mode != "stream_echo" {
-                    let mut reply = b"STDIN:".to_vec();
-                    reply.extend_from_slice(&buf);
-                    let _ = handle.data(channel, Bytes::from(reply)).await;
+            if let Some(mode) = self.exec_stdin_channels.remove(&channel) {
+                match mode {
+                    MockExecStdinMode::Buffer(buf) => {
+                        let handle = session.handle();
+                        let mut reply = b"STDIN:".to_vec();
+                        reply.extend_from_slice(&buf);
+                        let _ = handle.data(channel, Bytes::from(reply)).await;
+                        let _ = handle.exit_status_request(channel, 0).await;
+                        let _ = handle.eof(channel).await;
+                        let _ = handle.close(channel).await;
+                    }
+                    MockExecStdinMode::StreamEcho(tx) => {
+                        // drop(tx) 通知独立回写任务在全部已入队数据回显完成后有序发送 exit_status / eof / close
+                        drop(tx);
+                    }
                 }
-                let _ = handle.exit_status_request(channel, 0).await;
-                let _ = handle.eof(channel).await;
-                let _ = handle.close(channel).await;
             }
             Ok(())
         }
