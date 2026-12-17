@@ -4,7 +4,23 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.2.0] - 2026-12-17
+
+### 🚀 Features
+- **零监听端口原生 `stdio` MCP Server (`agent-gate mcp` / `--mcp`)**：通过 `stdin`/`stdout` JSON-RPC 2.0 暴露 `list_hosts`、`ssh_exec`、`ssh_upload`、`ssh_download`，零本机端口监听、内置短空闲连接池、瞬断自动退避重试与脱敏审计日志 (`mcp_audit.log`)，桌面端「MCP 接入」页提供全客户端接入指引与托管机器代号速查
+- **Termius 原生 Rust 本地离线全量同步与层级分组管理**：免运行 Termius，原生只读解析 IndexedDB (LevelDB + Snappy + V8 Structured Clone) 与系统凭据库 `localKey` (XSalsa20-Poly1305)，支持嵌套分组树、`known_hosts` 规范化导入、以 Termius 为准去重同步与桌面端分组折叠/筛选/批量分组管理
+- **全工作台机器代号一键复制**：在左侧主机卡片、右侧详情顶栏、「本地隔离凭证 → Agent 登录用户」、新建/编辑弹窗、批量管理工作台（支持批量按行复制）及「MCP 接入」代号速查卡片全面支持一键复制纯代号，并新增 `Cmd/Ctrl+Shift+C` 全局快捷键
+- **Termius 风格工作台、设置页、关于页与内置版本更新检查**：重构左侧固定导航栏与分组树，新增 4 大分类设置页（通用/安全/网络重试/MCP 与导入）、独立「关于软件」页与应用内 GitHub Release 自动检查更新（含平台安装包精准匹配与域名白名单校验）
+- **批量管理工作台与开机自启动模式**：新增主机批量启停、并发测试、批量分组、批量认证策略变更与二次确认清理；新增跨平台开机自启动开关并支持选择「默认最小化到菜单栏/托盘」或「启动时打开主窗口」
+- **OpenSSH `ssh_config` 批量导入**：新增 `import-ssh-config` CLI 与桌面端导入入口，自动规范化去重代号并安全导入 `IdentityFile` 私钥
+
+### 🔒 Security & Bug Fixes
+- **主密钥钥匙串托管与 Fail-closed 保护加固**：主密钥写入并回读验证系统凭据库成功后自动覆写删除磁盘 `master.key`；`load_or_create_master_key` 全量改用 `fs::symlink_metadata` 区分 `NotFound` 与权限/悬空软链异常，绝不在异常状态下生成新密钥覆盖系统钥匙串
+- **MCP 本地文件路径白名单沙箱与同句柄有界读取**：`ssh_upload` / `ssh_download` 限制在工作区 / 临时目录 / `AGENTGATE_MCP_ALLOWED_DIRS` 白名单内，逐级拦截符号链接、悬空软链、`$HOME` 隐藏配置及工作区高危文件；MCP 上传与 `ssh_config` `IdentityFile` 统一复用带 `(dev, ino)` 校验的有界单句柄读取器与跨平台大小写感知路径比对
+- **SFTP 只读上传顺序与敏感载荷缓冲区零化**：原子临时文件与直接覆写回退路径统一先以 `0o600` 写入全部数据分块后再 `FSETSTAT` 落盘最终权限（修复向 Windows OpenSSH / NFSv3 上传 `0400`/`0444` 文件失败问题）；消费 SFTP 接收帧前擦除底层已用容量区，并将 MCP `stdio` 请求/响应行缓冲接入 `ZeroizingString` / `ZeroizingBytes`
+- **TOFU 主机公钥算法协商与 Termius 按层就近认证决策**：连上游前按已绑定公钥算法置顶协商（兼容 ECDSA/RSA）并规范化比对；修复 Termius 父分组默认私钥跨层抢占主机自身显式密码的问题，保留同层 `fallback_password` 支持公钥被拒自动回退密码
+- **跨进程 `vault.lock` 事务、SSH 通道回执透传与易失自启动路径拦截**：桌面端全量写操作接入跨进程排他锁事务，避免覆盖后台 `agent-gate mcp` 新绑定 TOFU 指纹；本地 SSH 中转 `env_request` 按 RFC 4254 同步透传上游回执；拦截 macOS `/Volumes`/`AppTranslocation`、Linux `/tmp`/全局可写目录及 Windows `%TEMP%` 易失路径注册开机自启动
+- **界面交互、托盘与构建链路修复**：优化主机卡片与详情顶栏布局彻底解决长代号被挤压遮挡及冗余重复备注截断残字问题；修复跨平台托盘状态同步与审计日志同句柄增量读取；声明 `rust-version = "1.91"` 并锁定 CI/Release 工具链版本与校验门禁
 
 ## [0.1.12] - 2026-11-25
 

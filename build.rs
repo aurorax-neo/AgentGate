@@ -4,7 +4,8 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = embed_resource::compile("assets/agentgate.rc", embed_resource::NONE)
-            .manifest_optional();
+        embed_resource::compile("assets/agentgate.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("failed to compile Windows icon resource assets/agentgate.rc");
     }
 }

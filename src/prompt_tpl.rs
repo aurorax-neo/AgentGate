@@ -2,6 +2,79 @@ use anyhow::{Result, anyhow};
 
 use crate::models::{AgentAuthMode, CopyFormat, RelayHost, RelayRuntimeState};
 
+/// MCP 客户端配置导出格式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpConfigFormat {
+    /// 标准 JSON（兼容 Antigravity `~/.gemini/config/mcp_config.json` 与 Claude Code）
+    Json,
+    /// Codex `~/.codex/config.toml` TOML 片段
+    CodexToml,
+    /// 包含 Antigravity、Claude Code 与 Codex 全部客户端的配置指南
+    All,
+}
+
+/// 解析当前 `agent-gate` 可执行文件绝对路径（用于生成开箱即用的 stdio MCP 配置）
+pub fn resolve_agentgate_executable() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| {
+            let canon = p.canonicalize().unwrap_or(p);
+            crate::storage::strip_windows_verbatim_prefix(canon)
+        })
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "agent-gate".to_string())
+}
+
+/// 按目标 Shell 安全引用路径：POSIX 使用单引号防 `$`/反引号展开，Windows 使用双引号
+fn shell_quote_path(path: &str, is_windows: bool) -> String {
+    if is_windows {
+        format!("\"{}\"", path.replace('"', "\\\""))
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// 一键生成零监听端口 `stdio` MCP 配置（绝不包含任何真实服务器地址或凭据）
+pub fn render_mcp_config(format: McpConfigFormat, exe_override: Option<&str>) -> String {
+    let exe = exe_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(resolve_agentgate_executable);
+
+    let json_val = serde_json::json!({
+        "mcpServers": {
+            "agent-gate": {
+                "command": exe,
+                "args": ["mcp"]
+            }
+        }
+    });
+    let json_str = serde_json::to_string_pretty(&json_val).unwrap_or_else(|_| "{}".to_string());
+    let toml_escaped_exe = exe.replace('\\', "\\\\").replace('"', "\\\"");
+    let toml_str = format!(
+        "[mcp_servers.agent-gate]\ncommand = \"{}\"\nargs = [\"mcp\"]\n",
+        toml_escaped_exe
+    );
+    let cli_quoted_exe = shell_quote_path(&exe, cfg!(windows));
+
+    match format {
+        McpConfigFormat::Json => json_str,
+        McpConfigFormat::CodexToml => toml_str,
+        McpConfigFormat::All => format!(
+            "# 1) Antigravity (~/.gemini/config/mcp_config.json) & Claude Code (.mcp.json / ~/.claude.json)\n\
+             {json_str}\n\n\
+             # 2) Claude Code CLI\n\
+             claude mcp add --transport stdio agent-gate -- {cli_quoted_exe} mcp\n\n\
+             # 3) Codex (~/.codex/config.toml)\n\
+             {toml_str}\
+             # Or via Codex CLI:\n\
+             codex mcp add agent-gate -- {cli_quoted_exe} mcp\n"
+        ),
+    }
+}
+
 /// 返回当前操作系统下 OpenSSH 的空 known_hosts 设备路径（Windows 为 NUL，Linux/macOS 为 /dev/null）
 pub fn platform_null_known_hosts() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
@@ -64,6 +137,7 @@ pub fn render_agent_snippet_with_null_dev(
                     .dedicated_key_path
                     .as_deref()
                     .ok_or_else(|| anyhow!("当前未找到本机专用密钥文件，请重置专用密钥"))?;
+                let quoted_key = shell_quote_path(key_path, null_hosts_dev.eq_ignore_ascii_case("NUL"));
                 Ok(format!(
                     "[SSH 目标代号: {codename}]\n\
                      Host: {bind_host}\n\
@@ -71,7 +145,7 @@ pub fn render_agent_snippet_with_null_dev(
                      User: {codename}\n\
                      AuthMode: DedicatedKey\n\
                      IdentityFile: {key_path}\n\
-                     Command: ssh -i \"{key_path}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile={null_hosts_dev} -p {local_port} {codename}@{bind_host}"
+                     Command: ssh -i {quoted_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile={null_hosts_dev} -p {local_port} {codename}@{bind_host}"
                 ))
             }
         },
@@ -84,8 +158,9 @@ pub fn render_agent_snippet_with_null_dev(
                     .dedicated_key_path
                     .as_deref()
                     .ok_or_else(|| anyhow!("当前未找到本机专用密钥文件，请重置专用密钥"))?;
+                let quoted_key = shell_quote_path(key_path, null_hosts_dev.eq_ignore_ascii_case("NUL"));
                 Ok(format!(
-                    "ssh -i \"{key_path}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile={null_hosts_dev} -p {local_port} {codename}@{bind_host}"
+                    "ssh -i {quoted_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile={null_hosts_dev} -p {local_port} {codename}@{bind_host}"
                 ))
             }
         },
@@ -104,6 +179,7 @@ mod tests {
             id: Uuid::new_v4(),
             codename: "jade-sentry-01".to_string(),
             label: "内网测试机".to_string(),
+            group: String::new(),
             local_bind_host: "127.0.0.1".to_string(),
             local_port: 54321,
             agent_password: "TempAbc123-Xyz789-Qwe456".to_string(),
@@ -122,6 +198,7 @@ mod tests {
             agent_auth_mode: AgentAuthMode::EphemeralPassword,
             dedicated_key_openssh_pem: None,
             pinned_host_key_openssh: None,
+            termius_host_id: None,
             created_at: "2026-11-10 12:00:00".to_string(),
             updated_at: "2026-11-10 12:00:00".to_string(),
         };
@@ -191,7 +268,8 @@ mod tests {
         assert!(!win_card.contains("172.16.99.88"));
         assert!(!win_card.contains("ubuntu_prod"));
 
-        // 验证 Linux / macOS 平台下 /dev/null 与纯命令导出
+        // 验证 Linux / macOS 平台下 /dev/null 与 POSIX 单引号防 Shell 展开
+        runtime.dedicated_key_path = Some("/tmp/it's/$HOME/`id`/key_id_ed25519".to_string());
         let unix_cmd = render_agent_snippet_with_null_dev(
             &host,
             &runtime,
@@ -200,6 +278,38 @@ mod tests {
         )
         .expect("unix cmd");
         assert!(unix_cmd.contains("UserKnownHostsFile=/dev/null"));
+        assert!(unix_cmd.contains("ssh -i '/tmp/it'\\''s/$HOME/`id`/key_id_ed25519'"));
         assert!(unix_cmd.contains("-p 60123 silver-orbit-02@127.0.0.1"));
+    }
+
+    #[test]
+    fn test_render_mcp_config_json_and_codex_toml() {
+        let json_out = render_mcp_config(
+            McpConfigFormat::Json,
+            Some("/Applications/AgentGate.app/Contents/MacOS/agent-gate"),
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_out).expect("MCP JSON config must be valid JSON");
+        assert_eq!(
+            parsed["mcpServers"]["agent-gate"]["command"],
+            "/Applications/AgentGate.app/Contents/MacOS/agent-gate"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["agent-gate"]["args"],
+            serde_json::json!(["mcp"])
+        );
+
+        let toml_out = render_mcp_config(
+            McpConfigFormat::CodexToml,
+            Some(r"C:\Program Files\AgentGate\AgentGate.exe"),
+        );
+        assert!(toml_out.contains("[mcp_servers.agent-gate]"));
+        assert!(toml_out.contains(r#"command = "C:\\Program Files\\AgentGate\\AgentGate.exe""#));
+        assert!(toml_out.contains(r#"args = ["mcp"]"#));
+
+        let all_out = render_mcp_config(McpConfigFormat::All, Some("/usr/local/bin/agent-gate"));
+        assert!(all_out.contains("mcp_config.json"));
+        assert!(all_out.contains("claude mcp add"));
+        assert!(all_out.contains("codex mcp add"));
     }
 }

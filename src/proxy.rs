@@ -11,39 +11,72 @@ use crate::models::ProxyConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// 校验目标主机名与代理凭据，阻断 CRLF 头部注入与控制字符（修复 [HIGH-03]）
+/// 剥离合法 IPv6 字面量首尾方括号（如 `[2001:db8::1]` -> `2001:db8::1`）
+fn strip_ipv6_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+/// 按 RFC 2817 / RFC 3986 格式化 HTTP CONNECT 的 `authority`（IPv6 字面量强制包裹方括号）
+fn format_http_authority(host: &str, port: u16) -> String {
+    let bare = strip_ipv6_brackets(host);
+    if bare.parse::<Ipv6Addr>().is_ok() || bare.contains(':') {
+        format!("[{}]:{}", bare, port)
+    } else {
+        format!("{}:{}", bare, port)
+    }
+}
+
+/// 校验目标主机名与代理凭据，阻断 CRLF 头部注入、控制字符及 HTTP Basic 用户名非法冒号（修复 [HIGH-03] / [LOW-01]）
 fn validate_proxy_and_target_inputs(
     target_host: &str,
     proxy_host: Option<&str>,
     username: Option<&str>,
     password: Option<&str>,
+    is_http_connect: bool,
 ) -> Result<()> {
     let th = target_host.trim();
+    let th_bare = strip_ipv6_brackets(th);
     if th.is_empty()
+        || th_bare.is_empty()
         || th != target_host
         || th.chars().any(|c| c.is_control() || c.is_whitespace())
+        || th_bare.contains('[')
+        || th_bare.contains(']')
     {
         return Err(anyhow!(
-            "[阶段: 参数安全校验] 目标主机名包含非法空白或控制字符，已拒绝发起连接"
+            "[阶段: 参数安全校验] 目标主机名包含非法空白、括号或控制字符，已拒绝发起连接"
         ));
     }
     if let Some(ph) = proxy_host {
         let ph_trim = ph.trim();
+        let ph_bare = strip_ipv6_brackets(ph_trim);
         if ph_trim.is_empty()
+            || ph_bare.is_empty()
             || ph_trim != ph
             || ph_trim.chars().any(|c| c.is_control() || c.is_whitespace())
+            || ph_bare.contains('[')
+            || ph_bare.contains(']')
         {
             return Err(anyhow!(
-                "[阶段: 参数安全校验] 代理服务器地址包含非法空白或控制字符"
+                "[阶段: 参数安全校验] 代理服务器地址包含非法空白、括号或控制字符"
             ));
         }
     }
-    if let Some(u) = username
-        && u.chars().any(|c| c.is_control())
-    {
-        return Err(anyhow!(
-            "[阶段: 参数安全校验] 代理认证用户名包含非法控制字符"
-        ));
+    if let Some(u) = username {
+        if u.chars().any(|c| c.is_control()) {
+            return Err(anyhow!(
+                "[阶段: 参数安全校验] 代理认证用户名包含非法控制字符"
+            ));
+        }
+        if is_http_connect && u.contains(':') {
+            return Err(anyhow!(
+                "[阶段: 参数安全校验] HTTP CONNECT 代理认证用户名不能包含冒号 ':'（RFC 7617 Basic 认证规范）"
+            ));
+        }
     }
     if let Some(p) = password
         && p.chars().any(|c| c.is_control())
@@ -64,7 +97,7 @@ pub async fn connect_via_proxy(
 ) -> Result<TcpStream> {
     let stream = match proxy {
         ProxyConfig::None => {
-            validate_proxy_and_target_inputs(target_host, None, None, None)?;
+            validate_proxy_and_target_inputs(target_host, None, None, None, false)?;
             connect_direct(target_host, target_port).await?
         }
         ProxyConfig::Socks5 {
@@ -78,6 +111,7 @@ pub async fn connect_via_proxy(
                 Some(host),
                 username.as_deref(),
                 password.as_deref(),
+                false,
             )?;
             connect_socks5(
                 host,
@@ -100,6 +134,7 @@ pub async fn connect_via_proxy(
                 Some(host),
                 username.as_deref(),
                 password.as_deref(),
+                true,
             )?;
             connect_http_tunnel(
                 host,
@@ -119,7 +154,8 @@ pub async fn connect_via_proxy(
 
 async fn connect_direct(target_host: &str, target_port: u16) -> Result<TcpStream> {
     let started = Instant::now();
-    timeout(CONNECT_TIMEOUT, TcpStream::connect((target_host, target_port)))
+    let bare_target = strip_ipv6_brackets(target_host);
+    timeout(CONNECT_TIMEOUT, TcpStream::connect((bare_target, target_port)))
         .await
         .map_err(|_| {
             anyhow!(
@@ -148,9 +184,12 @@ async fn connect_socks5(
     target_port: u16,
 ) -> Result<TcpStream> {
     timeout(CONNECT_TIMEOUT, async {
-        let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        let bare_proxy = strip_ipv6_brackets(proxy_host);
+        let bare_target = strip_ipv6_brackets(target_host);
+        let proxy_display = crate::models::format_host_port(bare_proxy, proxy_port);
+        let mut stream = TcpStream::connect((bare_proxy, proxy_port))
             .await
-            .with_context(|| format!("无法连接 SOCKS5 代理 {}:{}", proxy_host, proxy_port))?;
+            .with_context(|| format!("无法连接 SOCKS5 代理 {}", proxy_display))?;
 
         let has_auth = username.is_some_and(|u| !u.is_empty());
         if has_auth {
@@ -179,7 +218,9 @@ async fn connect_socks5(
                 auth_req.extend_from_slice(user);
                 auth_req.push(pass.len() as u8);
                 auth_req.extend_from_slice(pass);
-                stream.write_all(&auth_req).await?;
+                let write_res = stream.write_all(&auth_req).await;
+                crate::storage::zeroize_slice(&mut auth_req);
+                write_res?;
 
                 let mut auth_reply = [0u8; 2];
                 stream.read_exact(&mut auth_reply).await?;
@@ -191,16 +232,16 @@ async fn connect_socks5(
             other => return Err(anyhow!("SOCKS5 代理返回未知认证方式: 0x{:02x}", other)),
         }
 
-        let mut req = Vec::with_capacity(6 + target_host.len());
+        let mut req = Vec::with_capacity(6 + bare_target.len());
         req.extend_from_slice(&[0x05, 0x01, 0x00]);
-        if let Ok(ipv4) = target_host.parse::<Ipv4Addr>() {
+        if let Ok(ipv4) = bare_target.parse::<Ipv4Addr>() {
             req.push(0x01);
             req.extend_from_slice(&ipv4.octets());
-        } else if let Ok(ipv6) = target_host.parse::<Ipv6Addr>() {
+        } else if let Ok(ipv6) = bare_target.parse::<Ipv6Addr>() {
             req.push(0x04);
             req.extend_from_slice(&ipv6.octets());
         } else {
-            let domain = target_host.as_bytes();
+            let domain = bare_target.as_bytes();
             if domain.len() > 255 {
                 return Err(anyhow!("目标主机域名过长"));
             }
@@ -253,24 +294,33 @@ async fn connect_http_tunnel(
     target_port: u16,
 ) -> Result<TcpStream> {
     timeout(CONNECT_TIMEOUT, async {
-        let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        let bare_proxy = strip_ipv6_brackets(proxy_host);
+        let proxy_display = crate::models::format_host_port(bare_proxy, proxy_port);
+        let mut stream = TcpStream::connect((bare_proxy, proxy_port))
             .await
-            .with_context(|| format!("无法连接 HTTP 代理 {}:{}", proxy_host, proxy_port))?;
+            .with_context(|| format!("无法连接 HTTP 代理 {}", proxy_display))?;
 
-        let auth_header = if let Some(user) = username.filter(|u| !u.is_empty()) {
+        let mut auth_header = if let Some(user) = username.filter(|u| !u.is_empty()) {
             let pass = password.unwrap_or_default();
-            let raw = format!("{}:{}", user, pass);
-            let encoded = BASE64.encode(raw.as_bytes());
-            format!("Proxy-Authorization: Basic {}\r\n", encoded)
+            let mut raw = format!("{}:{}", user, pass);
+            let mut encoded = BASE64.encode(raw.as_bytes());
+            crate::storage::zeroize_string(&mut raw);
+            let header = format!("Proxy-Authorization: Basic {}\r\n", encoded);
+            crate::storage::zeroize_string(&mut encoded);
+            header
         } else {
             String::new()
         };
 
-        let connect_req = format!(
-            "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n{}Proxy-Connection: keep-alive\r\n\r\n",
-            target_host, target_port, target_host, target_port, auth_header
+        let authority = format_http_authority(target_host, target_port);
+        let mut connect_req = format!(
+            "CONNECT {} HTTP/1.1\r\nHost: {}\r\n{}Proxy-Connection: keep-alive\r\n\r\n",
+            authority, authority, auth_header
         );
-        stream.write_all(connect_req.as_bytes()).await?;
+        crate::storage::zeroize_string(&mut auth_header);
+        let write_res = stream.write_all(connect_req.as_bytes()).await;
+        crate::storage::zeroize_string(&mut connect_req);
+        write_res?;
 
         // 逐字节读取直到 \r\n\r\n，绝不吞掉后续 SSH 协议握手首包字节
         let mut header_bytes = Vec::with_capacity(256);
@@ -477,5 +527,195 @@ mod tests {
         )
         .await;
         assert!(res_cred.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_ipv6_direct_socks5_and_http_connect_tunnels() {
+        assert_eq!(format_http_authority("2001:db8::1", 22), "[2001:db8::1]:22");
+        assert_eq!(format_http_authority("[2001:db8::1]", 2222), "[2001:db8::1]:2222");
+        assert_eq!(format_http_authority("ssh.example.com", 22), "ssh.example.com:22");
+
+        // 1. 若环境支持 ::1 回环，直接验证直连、SOCKS5 (ATYP=0x04) 与 HTTP CONNECT ([::1]:port) 全矩阵
+        let Ok(v6_target) = TcpListener::bind(("::1", 0)).await else {
+            return;
+        };
+        let target_port = v6_target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = v6_target.accept().await {
+                tokio::spawn(async move {
+                    let _ = sock.write_all(b"SSH-2.0-IPv6Target\r\n").await;
+                });
+            }
+        });
+
+        // 1a. 直连带括号的 [::1] 必须自动剥离方括号并成功连通
+        let mut direct_s = connect_via_proxy(&ProxyConfig::None, "[::1]", target_port)
+            .await
+            .expect("direct connect to bracketed IPv6 [::1]");
+        let mut b0 = [0u8; 20];
+        direct_s.read_exact(&mut b0).await.unwrap();
+        assert_eq!(&b0, b"SSH-2.0-IPv6Target\r\n");
+
+        // 1b. SOCKS5 代理遇到带括号 [::1] 必须编码为 ATYP=0x04（IPv6 16字节）而非域名 0x03
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut client, _) = socks_listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            client.read_exact(&mut greeting).await.unwrap();
+            client.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 22];
+            client.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[0x05, 0x01, 0x00, 0x04], "SOCKS5 must send ATYP=0x04 for [::1]");
+            let port = u16::from_be_bytes([req[20], req[21]]);
+            let mut upstream = TcpStream::connect(("::1", port)).await.unwrap();
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let mut socks_s = connect_via_proxy(
+            &ProxyConfig::Socks5 {
+                host: "127.0.0.1".to_string(),
+                port: socks_port,
+                username: None,
+                password: None,
+            },
+            "[::1]",
+            target_port,
+        )
+        .await
+        .expect("socks5 connect to bracketed IPv6");
+        let mut b1 = [0u8; 20];
+        socks_s.read_exact(&mut b1).await.unwrap();
+        assert_eq!(&b1, b"SSH-2.0-IPv6Target\r\n");
+
+        // 1c. HTTP CONNECT 遇到裸 IPv6 `::1` 必须按 RFC 3986 发送 `CONNECT [::1]:port` 与 `Host: [::1]:port`
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut client, _) = http_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut b).await.unwrap();
+                req_buf.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            assert!(
+                req_str.starts_with(&format!("CONNECT [::1]:{} HTTP/1.1\r\n", target_port)),
+                "HTTP CONNECT must bracket bare IPv6, got: {}",
+                req_str
+            );
+            assert!(
+                req_str.contains(&format!("Host: [::1]:{}\r\n", target_port)),
+                "HTTP Host header must bracket bare IPv6, got: {}",
+                req_str
+            );
+            let mut upstream = TcpStream::connect(("::1", target_port)).await.unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let mut http_s = connect_via_proxy(
+            &ProxyConfig::HttpConnect {
+                host: "127.0.0.1".to_string(),
+                port: http_port,
+                username: None,
+                password: None,
+            },
+            "::1",
+            target_port,
+        )
+        .await
+        .expect("http connect to bare IPv6");
+        let mut b2 = [0u8; 20];
+        http_s.read_exact(&mut b2).await.unwrap();
+        assert_eq!(&b2, b"SSH-2.0-IPv6Target\r\n");
+    }
+
+    #[tokio::test]
+    async fn test_ipv6_proxy_error_brackets_address_for_full_sanitization() {
+        // 分配一个立即关闭的 IPv6 回环端口，验证 SOCKS5 与 HTTP 代理不可达报错均按 [addr]:port 格式化
+        let Ok(tmp_v6) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let closed_port = tmp_v6.local_addr().unwrap().port();
+        drop(tmp_v6);
+
+        let socks_cfg = ProxyConfig::Socks5 {
+            host: "::1".to_string(),
+            port: closed_port,
+            username: None,
+            password: None,
+        };
+        let err_s = connect_via_proxy(&socks_cfg, "127.0.0.1", 22)
+            .await
+            .expect_err("unreachable IPv6 SOCKS5 proxy must fail");
+        let expected = format!("[::1]:{}", closed_port);
+        assert!(
+            err_s.to_string().contains(&expected),
+            "SOCKS5 error should bracket IPv6 proxy host: {}",
+            err_s
+        );
+
+        let mut h = crate::models::RelayHost::new_template(0);
+        h.proxy = socks_cfg;
+        let sanitized = crate::ssh_relay::sanitize_error(&err_s.to_string(), &h);
+        assert!(
+            !sanitized.contains("::1") && !sanitized.contains(&closed_port.to_string()),
+            "sanitized IPv6 proxy error must redact both host and port: {}",
+            sanitized
+        );
+
+        let http_cfg = ProxyConfig::HttpConnect {
+            host: "::1".to_string(),
+            port: closed_port,
+            username: None,
+            password: None,
+        };
+        let err_h = connect_via_proxy(&http_cfg, "127.0.0.1", 22)
+            .await
+            .expect_err("unreachable IPv6 HTTP proxy must fail");
+        assert!(
+            err_h.to_string().contains(&expected),
+            "HTTP proxy error should bracket IPv6 proxy host: {}",
+            err_h
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_connect_rejects_colon_in_proxy_username_rfc7617() {
+        let bad_http = ProxyConfig::HttpConnect {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            username: Some("corp:alice".to_string()),
+            password: Some("secret".to_string()),
+        };
+        let err = connect_via_proxy(&bad_http, "127.0.0.1", 22)
+            .await
+            .expect_err("HTTP CONNECT username with ':' must be rejected per RFC 7617");
+        assert!(
+            err.to_string().contains("RFC 7617") || err.to_string().contains(':'),
+            "unexpected error: {}",
+            err
+        );
+
+        // SOCKS5 采用长度前缀二进制认证帧，允许用户名包含 ':'
+        assert!(
+            validate_proxy_and_target_inputs(
+                "127.0.0.1",
+                Some("127.0.0.1"),
+                Some("corp:alice"),
+                Some("secret"),
+                false
+            )
+            .is_ok()
+        );
     }
 }

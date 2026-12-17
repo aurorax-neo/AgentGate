@@ -1,19 +1,41 @@
 # AgentGate
 
-基于 **Rust + GPUI + russh** 构建的跨平台菜单栏 SSH 安全隔离中转工作台（支持 **macOS / Windows / Linux**）。
+基于 **Rust + GPUI + russh** 构建的跨平台 SSH 安全隔离工作台与零监听端口 `stdio` MCP Server（支持 **macOS / Windows / Linux**）。
 
-AgentGate 专为与 AI Agent（如 Codex、Claude Code、Cursor 等）协同运维远端服务器设计：**对外仅向 AI Agent 暴露机器唯一代号（`codename`）、本地回环地址 `127.0.0.1:<随机未占用端口>` 以及临时密码或本机专用 Ed25519 密钥**；真实远端 IP、端口、登录用户名、真实密码/私钥与代理凭据全部加密保存在本机，永不进入 Agent 配置文件、终端命令行或对话上下文。
+AgentGate 专为与 AI Agent（如 Antigravity、Claude Code、Codex、Cursor 等）协同运维远端服务器设计：**真实远端 IP、端口、登录用户名、真实密码/私钥与代理凭据全部经 `AES-256-GCM` 加密保存在本机 `vault.enc`，永不进入 Agent 配置文件、终端命令行或对话上下文**。
 
 ---
 
-## 架构与隔离原理
+## 两种隔离接入模式
+
+### 模式一：零监听端口的原生 `stdio` MCP Server（推荐给支持 MCP 的 AI Agent）
+
+通过 `agent-gate mcp`（或 `agent-gate --mcp`）进入无头 `stdio` JSON-RPC 2.0 模式：**全程不在本机 `bind` 任何 TCP/UDP 监听端口**，由 AgentGate 进程内直接经 `russh` + 出站代理 + TOFU 指纹校验连接真实远端主机，支持短空闲连接池加速连续命令与热读取 `vault.enc`。
+
+```text
++-----------------------+      stdin / stdout (JSON-RPC 2.0)      +-----------------------------------+
+|  AI Agent / MCP Host  | <=====================================> |      agent-gate mcp (零监听端口)   |
+| (仅知晓机器唯一代号)    |  Tools: list_hosts / ssh_exec /        |  - 零本地 TCP/UDP bind             |
+|                       |         ssh_upload / ssh_download       |  - 热读取加密仓库 vault.enc         |
+|                       |  (全部输出与报错严格脱敏)                 |  - 短空闲出站连接池 + 瞬断退避重试  |
++-----------------------+                                         +-----------------+-----------------+
+                                                                                    |
+                                                                                    | 纯出站 (直连 / SOCKS5 / HTTP)
+                                                                                    | + TOFU 主机公钥强校验写回
+                                                                                    v
+                                                                  +-----------------------------------+
+                                                                  |         真实远端 SSH 服务器         |
+                                                                  +-----------------------------------+
+```
+
+### 模式二：本地回环 SSH 中转工作台（适配任意标准 SSH 客户端与交互式终端）
 
 ```text
 +-------------------+        SSH (仅限本机回环)         +-----------------------------------+
 |     AI Agent      | ------------------------------> |             AgentGate             |
-| (仅知晓代号与本地端口) |   Host: 127.0.0.1:<随机端口>      |  - 校验唯一代号 (codename)         |
-|                   |   User: <codename>              |  - 恒定时间校验临时密码 / 专用公钥   |
-|                   |   Auth: 24位临时密码 / 专用密钥    |  - 双向桥接 exec/shell/pty/sftp   |
+| (仅知晓代号与本地端口) |   Host: 127.0.0.1:<固定端口>      |  - 校验唯一代号 (codename)         |
+|                   |   User: <codename>              |  - 恒定时间校验本地密码 / 专用公钥   |
+|                   |   Auth: 24位本地密码 / 专用密钥    |  - 双向桥接 exec/shell/pty/sftp   |
 +-------------------+                                 +-----------------+-----------------+
                                                                         |
                                                                         | 直连 / SOCKS5 / HTTP CONNECT
@@ -28,28 +50,95 @@ AgentGate 专为与 AI Agent（如 Codex、Claude Code、Cursor 等）协同运�
 
 ---
 
-## 核心安全特性
+## 核心安全与稳定性特性
 
-1. **零真实凭据暴露**：
-   - 每次开启单条主机中转时，自动绑定 `127.0.0.1:0` 分配未占用的随机本地端口，杜绝局域网或公网扫描访问。
-   - 强制校验本地登录用户名必须等于该机器的唯一 `codename`，且禁止 `codename` 与真实远端用户名相同。
-   - 生成发给 Agent 的提示词卡片或 SSH 命令时，仅包含 `codename`、`127.0.0.1`、本地随机端口及临时密码/专用密钥路径。
-2. **本机 `AES-256-GCM` 加密仓库与内存擦除**：
-   - 真实主机配置通过 256-bit 主密钥（`master.key`）与每次写入随机生成的 96-bit Nonce 加密持久化至 `vault.enc`。
-   - 主密钥、加解密明文缓冲区及轮换/停止后的临时密码均通过 `write_volatile` + 编译器屏障在内存中立即覆写清零。
-   - 类 Unix 系统强制设置目录 `0700`、密钥文件 `0600` 权限；Windows 系统通过 `icacls` 仅授予当前用户与系统管理员访问权限。
-3. **上游主机密钥 TOFU 绑定与防中间人攻击**：
-   - 首次连接远端真实 SSH 主机时自动记录并加密持久化其公钥指纹（Trust On First Use）。
-   - 后续每次连接均采用恒定时间比对校验远端主机公钥；一旦指纹异常立即阻断连接并写入安全审计日志。
+1. **零真实凭据暴露与全量输出脱敏**：
+   - 本地 SSH 中转仅允许绑定回环地址（`127.0.0.1` / `::1` / `localhost`），强制校验本地用户名等于唯一 `codename`、禁止 `codename == real_user`，并严格按主机当前 `AgentAuthMode`（临时密码 / 专用密钥）互斥鉴权。
+   - 原生 `stdio` MCP 模式全程零监听端口；所有工具输出（`stdout`/`stderr`、UTF-8/Base64 下载及本地落盘文件）与报错信息均经 `sanitize_error`/`sanitize_bytes` 严格脱敏，且 `local_path` 强制拦截凭据金库、`~/.ssh`、云密钥与系统自启动/Shell 启动脚本等敏感目录，绝不泄露 `real_host`、`real_port`、`real_user`、真实密码/私钥或代理凭据。
+2. **本机 `AES-256-GCM` 加密仓库、跨进程文件锁与系统凭据库托管**：
+   - 真实主机配置通过 256-bit 主密钥（`PBKDF2-HMAC-SHA256` + `AES-256-GCM` 信封封装 `master.key`，macOS 通过 `security -i` stdin 管道托管至 Keychain、Windows 托管至 Credential Manager、Linux 支持 `secret-tool`）加密持久化至 `vault.enc`，并通过跨进程 `vault.lock` 排他锁保证桌面端、MCP 与 CLI 并发读写零丢失更新。
+   - 密钥与临时密码缓冲区均通过 `write_volatile` + 编译器屏障在内存中擦除；类 Unix 系统强制目录 `0700`、敏感文件 `0600` 权限，Windows 通过 `icacls` 收紧 ACL。
+3. **上游主机密钥 TOFU 强绑定与瞬断自动恢复**：
+   - 首次连接自动记录远端 SSH 主机公钥并安全写回 `vault.enc`（桌面中转与 MCP 模式通用）；后续每次连接均采用恒定时间比对校验。
+   - 针对网络/代理抖动、TCP/SSH 握手瞬断，中转 `ensure_upstream` 与 MCP 出站建连均同步遵循设置页的 `upstream_retry_profile`（默认最多重试 2 次，退避 `300ms` / `800ms`）；**若遇 TOFU 指纹不匹配或认证凭据错误，立即中止报错，绝不重试**。
 4. **独立出站代理与全阶段超时保护**：
-   - 每条主机可独立配置 **直连**、**SOCKS5 代理**（支持用户名/密码认证）或 **HTTP CONNECT 隧道代理**（支持 Basic 认证）。
-   - 代理握手与上游 SSH 协议握手全程受超时保护，且任何上游报错均自动脱敏真实主机 IP、真实账号、密码与代理凭据。
-5. **全操作内置模态二次确认**：
-   - 启动中转、停止中转、全部停止、新建/保存主机、删除主机、轮换临时密码/重置专用密钥、切换认证模式、复制 Agent 配置，所有操作均需经过 GPUI 内置二次确认弹窗确认（支持 `Enter` 确认 / `Esc` 取消）。
-6. **三端菜单栏常驻（无 Dock / 任务栏图标）**：
-   - macOS 采用 `LSUIElement` / `NSApplicationActivationPolicyAccessory` 驻留系统右上角菜单栏；
-   - Windows 采用 `Shell_NotifyIconW` 驻留系统托盘并隐藏任务栏按钮；
-   - Linux 采用 `StatusNotifierItem` (`ksni`) 驻留系统状态栏。
+   - 每条主机可独立配置 **直连**、**SOCKS5 代理**（支持用户名/密码认证）或 **HTTP CONNECT 隧道代理**（支持 Basic 认证），并阻断代理握手 CRLF / 控制字符注入。
+5. **原生 Termius 全量离线同步、OpenSSH 配置导入与分组/批量管理**：
+   - 内置纯 Rust Termius 离线仓库解密器（`agent-gate import-termius` 及桌面一键同步）：自动读取本地 Termius LevelDB/IndexedDB 与系统钥匙串 `localKey`，自动解析多级分组、凭据、私钥、代理与 `known_hosts` 指纹，按端点自动去重并以 Termius 为准覆盖同步与清理已删条目。
+   - 支持 CLI（`agent-gate import-ssh-config <path>`）及桌面端批量导入标准 `ssh_config`，自动规范化去重 `codename`、规避 `codename == real_user` 与保留名 `agent`，并读取受大小限制的可读 `IdentityFile` 私钥。
+   - 桌面工作台支持主机多级分组筛选、批量启停/切换认证模式/移入分组/删除、开机自启动开关及一键输出适配 Antigravity、Claude Code 与 Codex 的 `stdio` MCP 全客户端指引。
+6. **三端菜单栏常驻与全操作二次确认**：
+   - 启动/停止中转、新建/保存/删除主机、轮换凭证、复制配置均内置模态二次确认弹窗（`Enter` 确认 / `Esc` 取消），顶部状态提示采用零挤压悬浮通知（Toast），主机列表支持拖拽排序并持久化。
+
+---
+
+## 原生 `stdio` MCP Server 使用指南
+
+### 1. 一键生成并接入客户端配置
+
+运行以下命令自动解析当前可执行文件绝对路径并输出配置（或在桌面工作台顶栏点击 **「MCP」** 一键复制 JSON）：
+
+```bash
+# 输出标准 JSON（直接写入 Antigravity ~/.gemini/config/mcp_config.json 或 Claude Code .mcp.json）
+agent-gate mcp-config
+
+# 输出 Codex ~/.codex/config.toml 片段
+agent-gate mcp-config --format codex-toml
+
+# 同时输出 Antigravity / Claude Code / Codex 完整接入指令
+agent-gate mcp-config --format all
+```
+
+- **Antigravity (`~/.gemini/config/mcp_config.json`) / Claude Code (`.mcp.json` / `~/.claude.json`)**：
+  ```json
+  {
+    "mcpServers": {
+      "agent-gate": {
+        "command": "/Applications/AgentGate.app/Contents/MacOS/agent-gate",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+
+- **Codex (`~/.codex/config.toml`)**：
+  ```toml
+  [mcp_servers.agent-gate]
+  command = "/Applications/AgentGate.app/Contents/MacOS/agent-gate"
+  args = ["mcp"]
+  ```
+
+### 2. 暴露的 MCP Tools
+
+| Tool 名称 | 核心参数 | 功能说明 |
+| :--- | :--- | :--- |
+| `list_hosts` | 无 | 列出 `vault.enc` 中全部可用机器代号、脱敏分组与备注、代理模式、认证类型及 TOFU 绑定状态（绝不返回真实 IP/端口/账号/密文） |
+| `ssh_exec` | `codename`, `command`, `stdin?`, `timeout_secs?` | 经纯出站 SSH 执行非交互命令，返回严格脱敏的 `exit_code`、`stdout`、`stderr` |
+| `ssh_upload` | `codename`, `remote_path`, `local_path \| content \| content_base64`, `mode?`, `timeout_secs?` | 通过 SFTP 将本地文件或内联内容上传至远端路径（`local_path` 仅允许白名单目录，默认放行系统临时目录与安全工作目录，可通过 `AGENTGATE_MCP_ALLOWED_DIRS` 显式配置） |
+| `ssh_download` | `codename`, `remote_path`, `local_path?`, `encoding?`, `timeout_secs?` | 通过 SFTP 下载远端文件至受白名单沙箱约束的本地路径，或返回脱敏文本 / Base64 内容 |
+
+---
+
+## Termius 原生离线同步与 OpenSSH 配置批量导入
+
+```bash
+# 查看本地 Termius IndexedDB 诊断统计（不写入 vault.enc）
+agent-gate import-termius --stats
+
+# 预演从本地 Termius 全量去重并同步（不写入 vault.enc）
+agent-gate import-termius --dry-run
+
+# 正式以 Termius 为准全量导入、去重与覆盖同步到 vault.enc
+agent-gate import-termius
+
+# 预演/正式批量导入标准 ssh_config
+agent-gate import-ssh-config ~/Downloads/ssh_config --dry-run
+agent-gate import-ssh-config ~/Downloads/ssh_config
+```
+
+- **Termius 原生离线同步**：无需导出明文文件，纯 Rust 直接解析本地 Termius IndexedDB（LevelDB + Snappy + V8 + XSalsa20-Poly1305），自动读取多级分组、用户名/密码/私钥/口令、代理与 `known_hosts` 指纹，按端点去重并以 Termius 为准覆盖同步（保留纯手工新增主机）。
+- **OpenSSH `ssh_config` 导入**：自动处理 `Host *` 全局默认值、引号路径、`Key=Value` 语法与常见 `ProxyCommand`（SOCKS5 / HTTP CONNECT），跳过通配符条目，自动规范化去重 `codename` 并规避 `codename == real_user` 与保留名 `agent`。
+- 也可在桌面工作台直接点击 **「同步 Termius」** 或 **「导入 ssh_config」** 按钮完成一键操作。
 
 ---
 
@@ -65,41 +154,6 @@ AgentGate 专为与 AI Agent（如 Codex、Claude Code、Cursor 等）协同运�
 
 ---
 
-## 快速使用流程
-
-1. **新建受保护机器**：
-   打开 AgentGate 工作台，点击右上角 **「+ 新建主机」**，设定唯一代号（如 `cobalt-nexus-01`），填入真实远端 IP、端口、用户名、密码或 OpenSSH 私钥，按需配置 SOCKS5 / HTTP CONNECT 代理，选择对 Agent 暴露的认证方式（**临时随机密码** 或 **专用本地密钥 Ed25519**），点击保存并在模态框中二次确认。
-2. **开启本地随机端口中转**：
-   在左侧机器列表中点击目标代号的 **「开启中转」** 并二次确认，AgentGate 将在 `127.0.0.1` 分配未占用端口并启动本地 SSH 服务。
-3. **一键复制配置发给 Agent**：
-   点击 **「复制发给 Agent」** 并二次确认，直接粘贴至 AI Agent 对话框。
-
-### 复制给 AI Agent 的配置卡片示例
-
-- **临时密码模式**：
-  ```text
-  [SSH 目标代号: cobalt-nexus-01]
-  Host: 127.0.0.1
-  Port: 54918
-  User: cobalt-nexus-01
-  AuthMode: EphemeralPassword (24-char)
-  Password: <24位高熵随机临时密码>
-  Command: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 54918 cobalt-nexus-01@127.0.0.1
-  ```
-
-- **专用本地密钥模式（支持免交互 `BatchMode=yes`）**：
-  ```text
-  [SSH 目标代号: jade-sentry-02]
-  Host: 127.0.0.1
-  Port: 55102
-  User: jade-sentry-02
-  AuthMode: DedicatedKey (Ed25519)
-  IdentityFile: "/Users/<you>/Library/Application Support/AgentGate/agent_keys/jade-sentry-02_id_ed25519"
-  Command: ssh -i "/Users/<you>/Library/Application Support/AgentGate/agent_keys/jade-sentry-02_id_ed25519" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 55102 jade-sentry-02@127.0.0.1
-  ```
-
----
-
 ## 本机加密存储目录结构
 
 | 平台 | 默认应用数据目录 |
@@ -108,19 +162,24 @@ AgentGate 专为与 AI Agent（如 Codex、Claude Code、Cursor 等）协同运�
 | **Windows** | `%APPDATA%\AgentGate\` |
 | **Linux** | `~/.local/share/AgentGate/` |
 
-目录内文件说明：
-- `master.key`：本机随机生成的 256-bit 主密钥（权限 `0600`）。
+可通过环境变量 `AGENTGATE_DATA_DIR` 指定独立隔离的数据目录。目录内文件说明：
+- `master.key`：仅在系统凭据库不可用或指定了 `AGENTGATE_DATA_DIR` 时作为本机账户与路径绑定降级存储的 PBKDF2 + AES-256-GCM 信封封装 256-bit 主密钥（`AGTMK02\0`，权限 `0600`；推荐默认启用系统凭据库托管，迁移并回读验证成功后会自动安全擦除磁盘副本）。
 - `vault.enc`：`AES-256-GCM` 认证加密的主机与代理配置密文仓库（权限 `0600`）。
-- `agent_keys/<codename>_id_ed25519`：专为对应代号生成的本地 Ed25519 私钥（权限 `0600`）。
-- `ui_state.json`：界面深浅色主题与面板视图偏好状态。
+- `vault.lock`：跨进程并发读写排他文件锁（权限 `0600`）。
+- `agent_keys/<codename>_<short_id>_id_ed25519`：专为对应代号生成的本地 Ed25519 私钥（权限 `0600`）。
+- `mcp_audit.log`：无头 MCP 工具调用的脱敏 JSONL 审计日志（权限 `0600`，超 2 MiB 自动轮转）。
+- `ui_state.json`：界面深浅色主题、视图偏好、上游重试策略与上次运行态记录（权限 `0600`）。
 
 ---
 
 ## 本地开发与测试
 
 ```bash
-# 运行全量单元测试与本地 SSH 回环/代理端到端测试
+# 运行全量单元测试、MCP stdio E2E 集成测试与零监听端口断言
 cargo test
+
+# 运行 Clippy 静态检查
+cargo clippy --all-targets
 
 # 编译并启动桌面端工作台
 cargo run --release

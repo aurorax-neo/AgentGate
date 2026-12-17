@@ -12,6 +12,12 @@ pub enum TrayCommand {
     ToggleWindow,
     ShowWindow,
     HideWindow,
+    /// 原生层已完成窗口显示与置顶，仅需 GPUI 激活内部焦点并延时恢复普通窗口层级
+    ActivateWindowOnly,
+    /// 拉起窗口并直接打开设置页面
+    OpenSettings,
+    /// 拉起窗口并直接打开“关于软件”页面
+    OpenAbout,
     QuitApp,
 }
 
@@ -45,14 +51,16 @@ pub fn poll_tray_command() -> Option<TrayCommand> {
 pub fn is_window_visible() -> bool {
     #[cfg(target_os = "macos")]
     {
-        return macos_tray::is_window_actually_front_and_visible();
+        macos_tray::is_window_actually_front_and_visible()
     }
     #[cfg(target_os = "windows")]
     {
-        return windows_tray::is_window_actually_front_and_visible();
+        windows_tray::is_window_actually_front_and_visible()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    WINDOW_VISIBLE.load(Ordering::SeqCst)
+    {
+        WINDOW_VISIBLE.load(Ordering::SeqCst)
+    }
 }
 
 pub fn set_window_visible_flag(visible: bool) {
@@ -389,6 +397,18 @@ pub fn platform_set_window_visible(visible: bool) {
     linux_tray::set_visible(visible);
 }
 
+/// 退出前清理系统菜单栏 / 托盘图标，避免残影图标
+pub fn cleanup_platform_tray() {
+    #[cfg(target_os = "macos")]
+    macos_tray::cleanup();
+
+    #[cfg(target_os = "windows")]
+    windows_tray::cleanup();
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    linux_tray::cleanup();
+}
+
 /// 将临时置顶的主窗口恢复为普通窗口层级（macOS 下用于跨应用激活后恢复正常 Z 序交互）
 pub fn restore_normal_window_level() {
     #[cfg(target_os = "macos")]
@@ -429,16 +449,24 @@ mod macos_tray {
     static STATUS_ITEM_PTR: AtomicUsize = AtomicUsize::new(0);
     static STATUS_BUTTON_PTR: AtomicUsize = AtomicUsize::new(0);
     static STATUS_MENU_PTR: AtomicUsize = AtomicUsize::new(0);
-    static PENDING_MENU_ACTION: AtomicUsize = AtomicUsize::new(0);
+    static STATUS_TARGET_PTR: AtomicUsize = AtomicUsize::new(0);
+    static TOGGLE_MENU_ITEM_PTR: AtomicUsize = AtomicUsize::new(0);
     static WAS_VISIBLE_BEFORE_MENU: AtomicBool = AtomicBool::new(true);
+    static IN_POPUP_MENU: AtomicBool = AtomicBool::new(false);
     static LOGGED_FRAME: AtomicBool = AtomicBool::new(false);
 
+    // NSSquareStatusItemLength = -2.0（原生适配 macOS 26/27 Tahoe StatusKit / Liquid Glass 菜单栏槽位）
+    const NS_SQUARE_STATUS_ITEM_LENGTH: f64 = -2.0;
+    // NSImageOnly = 1
+    const NS_IMAGE_ONLY: u64 = 1;
     // NSEventMaskLeftMouseDown (1 << 1) | NSEventMaskRightMouseDown (1 << 3)
+    // 注：在 Accessory 应用处于后台非活跃态时，NSStatusBarButton 只有 MouseDown 掩码能稳定接收右键事件
     const LEFT_AND_RIGHT_MOUSE_DOWN_MASK: u64 = (1 << 1) | (1 << 3);
-    // NSEventTypeRightMouseDown = 3, NSEventTypeRightMouseUp = 4
+    // NSEventTypeRightMouseDown = 3, NSEventTypeRightMouseUp = 4, OtherMouseDown = 25, OtherMouseUp = 26
     const EVENT_TYPE_RIGHT_MOUSE_DOWN: u64 = 3;
     const EVENT_TYPE_RIGHT_MOUSE_UP: u64 = 4;
     const EVENT_TYPE_OTHER_MOUSE_DOWN: u64 = 25;
+    const EVENT_TYPE_OTHER_MOUSE_UP: u64 = 26;
     // NSEventModifierFlagControl = 1 << 18
     const MODIFIER_FLAG_CONTROL: u64 = 1 << 18;
     // NSWindowCollectionBehaviorMoveToActiveSpace = 1 << 1
@@ -657,6 +685,9 @@ mod macos_tray {
     }
 
     extern "C" fn on_status_bar_click(_this: &Object, _cmd: Sel, _sender: id) {
+        if IN_POPUP_MENU.load(Ordering::SeqCst) {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let event: id = msg_send![app, currentEvent];
@@ -666,76 +697,91 @@ mod macos_tray {
                 event_type == EVENT_TYPE_RIGHT_MOUSE_DOWN
                     || event_type == EVENT_TYPE_RIGHT_MOUSE_UP
                     || event_type == EVENT_TYPE_OTHER_MOUSE_DOWN
+                    || event_type == EVENT_TYPE_OTHER_MOUSE_UP
                     || (flags & MODIFIER_FLAG_CONTROL) != 0
             } else {
                 false
             };
 
+            let status_item_ptr = STATUS_ITEM_PTR.load(Ordering::SeqCst);
+            let button_ptr = STATUS_BUTTON_PTR.load(Ordering::SeqCst);
+            let menu_ptr = STATUS_MENU_PTR.load(Ordering::SeqCst);
+
             if is_right_click {
-                let menu_ptr = STATUS_MENU_PTR.load(Ordering::SeqCst);
-                if menu_ptr != 0 {
-                    // 右键菜单「显示 / 隐藏工作台」严格按窗口当前是否显示（isVisible && !isMiniaturized）切换，
-                    // 避免前方有其他窗口（如 ChatGPT）部分重叠时点击无法隐藏
+                if status_item_ptr != 0 && button_ptr != 0 && menu_ptr != 0 {
+                    // 动态刷新菜单第一项文案，避免状态不明确
                     let was_vis = is_window_currently_shown();
                     WAS_VISIBLE_BEFORE_MENU.store(was_vis, Ordering::SeqCst);
-                    PENDING_MENU_ACTION.store(0, Ordering::SeqCst);
-                    let menu = menu_ptr as id;
-                    // 使用鼠标当前全局屏幕坐标弹出右键菜单（inView: nil），确保菜单始终在鼠标所在屏幕弹出，绝不跳回窗口所在屏幕
-                    let mouse_loc: cocoa::foundation::NSPoint =
-                        msg_send![class!(NSEvent), mouseLocation];
-                    let _: BOOL = msg_send![
-                        menu,
-                        popUpMenuPositioningItem: nil
-                        atLocation: mouse_loc
-                        inView: nil
-                    ];
-                    // 在模态菜单完全关闭退出后再执行显隐切换或退出，避免被 NSMenu 模态循环回收焦点覆盖
-                    match PENDING_MENU_ACTION.swap(0, Ordering::SeqCst) {
-                        1 => {
-                            let should_show = !was_vis;
-                            super::set_window_visible_flag(should_show);
-                            set_visible(should_show);
-                            send_tray_command(if should_show {
-                                TrayCommand::ShowWindow
-                            } else {
-                                TrayCommand::HideWindow
-                            });
-                        }
-                        2 => {
-                            send_tray_command(TrayCommand::QuitApp);
-                        }
-                        _ => {}
+                    let toggle_item_ptr = TOGGLE_MENU_ITEM_PTR.load(Ordering::SeqCst);
+                    if toggle_item_ptr != 0 {
+                        let next_label = if was_vis {
+                            "隐藏工作台"
+                        } else {
+                            "显示工作台"
+                        };
+                        let ns_title = NSString::alloc(nil).init_str(next_label);
+                        let _: () = msg_send![toggle_item_ptr as id, setTitle: ns_title];
+                        let _: () = msg_send![ns_title, release];
                     }
+
+                    // macOS 26/27 (Tahoe NSSceneStatusItem) 标准做法：
+                    // 临时将 NSMenu 绑定到 statusItem 并由原生 performClick: 触发系统级定位，
+                    // 关闭后在 NSMenuDelegate::menuDidClose: 中立即解绑，避免 popUpMenuPositioningItem 坐标偏移或失效。
+                    let status_item = status_item_ptr as id;
+                    let button = button_ptr as id;
+                    let menu = menu_ptr as id;
+                    IN_POPUP_MENU.store(true, Ordering::SeqCst);
+                    let _: () = msg_send![status_item, setMenu: menu];
+                    let _: () = msg_send![button, performClick: nil];
+                    IN_POPUP_MENU.store(false, Ordering::SeqCst);
                 }
             } else {
+                if status_item_ptr != 0 {
+                    let _: () = msg_send![status_item_ptr as id, setMenu: nil];
+                }
                 // 在 AppKit 鼠标点击事件主线程内立即同步执行窗口拉起/隐藏，确保拥有系统焦点令牌
                 let should_show = !is_window_actually_front_and_visible();
                 super::set_window_visible_flag(should_show);
                 set_visible(should_show);
-                send_tray_command(if should_show {
-                    TrayCommand::ShowWindow
-                } else {
-                    TrayCommand::HideWindow
-                });
+                if should_show {
+                    send_tray_command(TrayCommand::ActivateWindowOnly);
+                }
             }
         }
     }
 
     extern "C" fn on_menu_toggle_window(_this: &Object, _cmd: Sel, _sender: id) {
-        PENDING_MENU_ACTION.store(1, Ordering::SeqCst);
         let should_show = !WAS_VISIBLE_BEFORE_MENU.load(Ordering::SeqCst);
         super::set_window_visible_flag(should_show);
         set_visible(should_show);
-        send_tray_command(if should_show {
-            TrayCommand::ShowWindow
-        } else {
-            TrayCommand::HideWindow
-        });
+        if should_show {
+            send_tray_command(TrayCommand::ActivateWindowOnly);
+        }
+    }
+
+    extern "C" fn on_menu_open_settings(_this: &Object, _cmd: Sel, _sender: id) {
+        super::set_window_visible_flag(true);
+        set_visible(true);
+        send_tray_command(TrayCommand::OpenSettings);
+    }
+
+    extern "C" fn on_menu_open_about(_this: &Object, _cmd: Sel, _sender: id) {
+        super::set_window_visible_flag(true);
+        set_visible(true);
+        send_tray_command(TrayCommand::OpenAbout);
     }
 
     extern "C" fn on_menu_quit_app(_this: &Object, _cmd: Sel, _sender: id) {
-        PENDING_MENU_ACTION.store(2, Ordering::SeqCst);
         send_tray_command(TrayCommand::QuitApp);
+    }
+
+    extern "C" fn menu_did_close(_this: &Object, _cmd: Sel, _menu: id) {
+        let status_item_ptr = STATUS_ITEM_PTR.load(Ordering::SeqCst);
+        if status_item_ptr != 0 {
+            unsafe {
+                let _: () = msg_send![status_item_ptr as id, setMenu: nil];
+            }
+        }
     }
 
     fn target_class() -> &'static Class {
@@ -751,8 +797,20 @@ mod macos_tray {
                     on_menu_toggle_window as extern "C" fn(&Object, Sel, id),
                 );
                 decl.add_method(
+                    sel!(onMenuOpenSettings:),
+                    on_menu_open_settings as extern "C" fn(&Object, Sel, id),
+                );
+                decl.add_method(
+                    sel!(onMenuOpenAbout:),
+                    on_menu_open_about as extern "C" fn(&Object, Sel, id),
+                );
+                decl.add_method(
                     sel!(onMenuQuitApp:),
                     on_menu_quit_app as extern "C" fn(&Object, Sel, id),
+                );
+                decl.add_method(
+                    sel!(menuDidClose:),
+                    menu_did_close as extern "C" fn(&Object, Sel, id),
                 );
                 decl.register();
             }
@@ -766,9 +824,10 @@ mod macos_tray {
             let app = NSApplication::sharedApplication(nil);
             app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
 
-            // 2. 创建系统菜单栏 NSStatusItem (NSVariableStatusItemLength = -1.0)
+            // 2. 创建系统菜单栏 NSStatusItem（使用原生 NSSquareStatusItemLength 兼容 macOS 26/27 Liquid Glass）
             let status_bar: id = msg_send![class!(NSStatusBar), systemStatusBar];
-            let status_item: id = msg_send![status_bar, statusItemWithLength: 28.0_f64];
+            let status_item: id =
+                msg_send![status_bar, statusItemWithLength: NS_SQUARE_STATUS_ITEM_LENGTH];
             let _: id = msg_send![status_item, retain];
             let _: () = msg_send![status_item, setVisible: YES];
             STATUS_ITEM_PTR.store(status_item as usize, Ordering::SeqCst);
@@ -785,20 +844,47 @@ mod macos_tray {
             let _: () = msg_send![ns_image, setSize: NSSize::new(18.0, 18.0)];
             let _: () = msg_send![ns_image, setTemplate: YES];
 
-            // 4. 构建右键上下文菜单（含显示/隐藏与退出按钮）
+            // 4. 构建右键上下文菜单（含显示/隐藏、打开设置、关于软件与退出按钮，绑定 NSMenuDelegate）
             let target: id = msg_send![target_class(), new];
-            let _: id = msg_send![target, retain];
+            STATUS_TARGET_PTR.store(target as usize, Ordering::SeqCst);
 
             let menu = NSMenu::new(nil);
+            let _: () = msg_send![menu, setDelegate: target];
             let empty_key = NSString::alloc(nil).init_str("");
-            let toggle_title = NSString::alloc(nil).init_str("显示 / 隐藏工作台");
+
+            let toggle_title = NSString::alloc(nil).init_str("隐藏工作台");
             let toggle_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
                 toggle_title,
                 sel!(onMenuToggleWindow:),
                 empty_key,
             );
+            let _: () = msg_send![toggle_title, release];
             let _: () = msg_send![toggle_item, setTarget: target];
             menu.addItem_(toggle_item);
+            let _: () = msg_send![toggle_item, release];
+            TOGGLE_MENU_ITEM_PTR.store(toggle_item as usize, Ordering::SeqCst);
+
+            let settings_title = NSString::alloc(nil).init_str("打开设置...");
+            let settings_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
+                settings_title,
+                sel!(onMenuOpenSettings:),
+                empty_key,
+            );
+            let _: () = msg_send![settings_title, release];
+            let _: () = msg_send![settings_item, setTarget: target];
+            menu.addItem_(settings_item);
+            let _: () = msg_send![settings_item, release];
+
+            let about_title = NSString::alloc(nil).init_str("关于 AgentGate");
+            let about_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
+                about_title,
+                sel!(onMenuOpenAbout:),
+                empty_key,
+            );
+            let _: () = msg_send![about_title, release];
+            let _: () = msg_send![about_item, setTarget: target];
+            menu.addItem_(about_item);
+            let _: () = msg_send![about_item, release];
 
             let sep = NSMenuItem::separatorItem(nil);
             menu.addItem_(sep);
@@ -810,32 +896,68 @@ mod macos_tray {
                 sel!(onMenuQuitApp:),
                 quit_key,
             );
+            let _: () = msg_send![quit_title, release];
+            let _: () = msg_send![quit_key, release];
+            let _: () = msg_send![empty_key, release];
             let _: () = msg_send![quit_item, setTarget: target];
             menu.addItem_(quit_item);
+            let _: () = msg_send![quit_item, release];
             STATUS_MENU_PTR.store(menu as usize, Ordering::SeqCst);
 
             // 5. 绑定图标与左/右键点击事件到 NSStatusBarButton
             let button: id = msg_send![status_item, button];
             if button != nil {
-                let _: id = msg_send![ns_image, retain];
                 let _: () = msg_send![button, setImage: ns_image];
+                let _: () = msg_send![button, setImagePosition: NS_IMAGE_ONLY];
                 let tooltip =
                     NSString::alloc(nil).init_str("AgentGate (左键显示/隐藏，右键打开菜单)");
                 let _: () = msg_send![button, setToolTip: tooltip];
+                let _: () = msg_send![tooltip, release];
 
                 let _: () = msg_send![button, setTarget: target];
                 let _: () = msg_send![button, setAction: sel!(onStatusBarClick:)];
                 let _: i64 = msg_send![button, sendActionOn: LEFT_AND_RIGHT_MOUSE_DOWN_MASK];
                 STATUS_BUTTON_PTR.store(button as usize, Ordering::SeqCst);
             }
+            let _: () = msg_send![ns_image, release];
+        }
+    }
+
+    pub fn cleanup() {
+        let status_item_ptr = STATUS_ITEM_PTR.swap(0, Ordering::SeqCst);
+        let button_ptr = STATUS_BUTTON_PTR.swap(0, Ordering::SeqCst);
+        let menu_ptr = STATUS_MENU_PTR.swap(0, Ordering::SeqCst);
+        let target_ptr = STATUS_TARGET_PTR.swap(0, Ordering::SeqCst);
+        TOGGLE_MENU_ITEM_PTR.store(0, Ordering::SeqCst);
+        unsafe {
+            if button_ptr != 0 {
+                let button = button_ptr as id;
+                let _: () = msg_send![button, setTarget: nil];
+            }
+            if status_item_ptr != 0 {
+                let status_item = status_item_ptr as id;
+                let _: () = msg_send![status_item, setMenu: nil];
+                let status_bar: id = msg_send![class!(NSStatusBar), systemStatusBar];
+                let _: () = msg_send![status_bar, removeStatusItem: status_item];
+                let _: () = msg_send![status_item, release];
+            }
+            if menu_ptr != 0 {
+                let menu = menu_ptr as id;
+                let _: () = msg_send![menu, setDelegate: nil];
+                let _: () = msg_send![menu, release];
+            }
+            if target_ptr != 0 {
+                let _: () = msg_send![target_ptr as id, release];
+            }
         }
     }
 
     pub fn log_status_bar_frame_once() {
-        if std::env::var("AGENTGATE_DEBUG_TRAY").as_deref() != Ok("1") {
-            return;
-        }
-        if LOGGED_FRAME.load(Ordering::SeqCst) {
+        static DEBUG_TRAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if LOGGED_FRAME.load(Ordering::Relaxed)
+            || !*DEBUG_TRAY
+                .get_or_init(|| std::env::var("AGENTGATE_DEBUG_TRAY").as_deref() == Ok("1"))
+        {
             return;
         }
         let ptr = STATUS_BUTTON_PTR.load(Ordering::SeqCst);
@@ -896,14 +1018,6 @@ mod macos_tray {
                     let _: () = msg_send![app, activate];
                 }
                 let _: () = msg_send![app, activateIgnoringOtherApps: YES];
-                // 激活完成后立即在当前事件帧内恢复为普通窗口层级 (NSNormalWindowLevel = 0)，
-                // 确保其他应用获得焦点时可正常覆盖在本程序上方
-                for i in 0..count {
-                    let win: id = msg_send![windows, objectAtIndex: i];
-                    if is_gpui_main_window(win) {
-                        let _: () = msg_send![win, setLevel: 0_i64];
-                    }
-                }
             }
             let _ = NO;
         }
@@ -933,17 +1047,18 @@ mod windows_tray {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, FindWindowExW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetCursorPos,
-        GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DispatchMessageW, FindWindowExW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
         IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_SEPARATOR,
-        MF_STRING, MSG, RegisterClassW, SW_HIDE, SW_MAXIMIZE, SW_NORMAL, SW_RESTORE, SW_SHOW,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindowAsync, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-        WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+        MF_STRING, MSG, PostMessageW, RegisterClassW, SW_HIDE, SW_MAXIMIZE, SW_NORMAL, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindowAsync, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -953,9 +1068,12 @@ mod windows_tray {
 
     const WM_TRAYICON: u32 = WM_APP + 0x47;
     const IDM_TOGGLE_WINDOW: usize = 1001;
-    const IDM_QUIT_APP: usize = 1002;
+    const IDM_OPEN_SETTINGS: usize = 1002;
+    const IDM_QUIT_APP: usize = 1003;
+    const IDM_OPEN_ABOUT: usize = 1004;
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
     static HIDDEN_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 
     /// 精确按 GPUI 注册的窗口类名 `Zed::Window` 与标题 `AgentGate` 查找主窗口，绝不误匹配系统内置 `Default IME` 窗口
@@ -1015,28 +1133,51 @@ mod windows_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_CLOSE {
+            // 供 NSIS 安装/卸载脚本向 GUI 托盘窗口发送优雅退出信号，而不波及无头 MCP 子进程（修复 [MED-07]）
+            send_tray_command(TrayCommand::QuitApp);
+            return LRESULT(0);
+        }
         if msg == WM_TRAYICON {
             let event = (lparam.0 & 0xffff) as u32;
             if event == WM_LBUTTONUP {
                 let should_show = !is_window_currently_shown();
                 set_window_visible_flag(should_show);
                 set_visible(should_show);
-                send_tray_command(if should_show {
-                    TrayCommand::ShowWindow
-                } else {
-                    TrayCommand::HideWindow
-                });
+                if should_show {
+                    send_tray_command(TrayCommand::ActivateWindowOnly);
+                }
             } else if event == WM_RBUTTONUP {
                 unsafe {
                     if let Ok(hmenu) = CreatePopupMenu() {
-                        let toggle_text: Vec<u16> =
-                            "显示 / 隐藏工作台\0".encode_utf16().collect();
+                        let shown = is_window_currently_shown();
+                        let toggle_text: Vec<u16> = if shown {
+                            "隐藏工作台\0"
+                        } else {
+                            "显示工作台\0"
+                        }
+                        .encode_utf16()
+                        .collect();
+                        let settings_text: Vec<u16> = "打开设置...\0".encode_utf16().collect();
+                        let about_text: Vec<u16> = "关于 AgentGate\0".encode_utf16().collect();
                         let quit_text: Vec<u16> = "退出 AgentGate\0".encode_utf16().collect();
                         let _ = AppendMenuW(
                             hmenu,
                             MF_STRING,
                             IDM_TOGGLE_WINDOW,
                             PCWSTR(toggle_text.as_ptr()),
+                        );
+                        let _ = AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            IDM_OPEN_SETTINGS,
+                            PCWSTR(settings_text.as_ptr()),
+                        );
+                        let _ = AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            IDM_OPEN_ABOUT,
+                            PCWSTR(about_text.as_ptr()),
                         );
                         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                         let _ = AppendMenuW(
@@ -1057,17 +1198,26 @@ mod windows_tray {
                             hwnd,
                             None,
                         );
+                        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                         let _ = DestroyMenu(hmenu);
                         match selected.0 as usize {
                             IDM_TOGGLE_WINDOW => {
-                                let should_show = !is_window_currently_shown();
+                                let should_show = !shown;
                                 set_window_visible_flag(should_show);
                                 set_visible(should_show);
-                                send_tray_command(if should_show {
-                                    TrayCommand::ShowWindow
-                                } else {
-                                    TrayCommand::HideWindow
-                                });
+                                if should_show {
+                                    send_tray_command(TrayCommand::ActivateWindowOnly);
+                                }
+                            }
+                            IDM_OPEN_SETTINGS => {
+                                set_window_visible_flag(true);
+                                set_visible(true);
+                                send_tray_command(TrayCommand::OpenSettings);
+                            }
+                            IDM_OPEN_ABOUT => {
+                                set_window_visible_flag(true);
+                                set_visible(true);
+                                send_tray_command(TrayCommand::OpenAbout);
                             }
                             IDM_QUIT_APP => send_tray_command(TrayCommand::QuitApp),
                             _ => {}
@@ -1151,6 +1301,7 @@ mod windows_tray {
                 bgra.as_ptr(),
             )
             .unwrap_or_default();
+            TRAY_HICON.store(hicon.0 as isize, Ordering::SeqCst);
 
             let mut nid = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -1174,6 +1325,27 @@ mod windows_tray {
                 DispatchMessageW(&msg);
             }
         });
+    }
+
+    pub fn cleanup() {
+        let raw = TRAY_HWND.swap(0, Ordering::SeqCst);
+        let hicon_raw = TRAY_HICON.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: HWND(raw as *mut _),
+                    uID: 1,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
+        if hicon_raw != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(hicon_raw as *mut _));
+            }
+        }
     }
 
     pub fn set_visible(visible: bool) {
@@ -1267,6 +1439,18 @@ mod linux_tray {
                     ..Default::default()
                 }
                 .into(),
+                StandardItem {
+                    label: "打开设置...".into(),
+                    activate: Box::new(|_| send_tray_command(TrayCommand::OpenSettings)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "关于 AgentGate".into(),
+                    activate: Box::new(|_| send_tray_command(TrayCommand::OpenAbout)),
+                    ..Default::default()
+                }
+                .into(),
                 MenuItem::Separator,
                 StandardItem {
                     label: "退出 AgentGate".into(),
@@ -1278,26 +1462,47 @@ mod linux_tray {
         }
     }
 
+    static LINUX_TRAY_HANDLE: std::sync::OnceLock<
+        std::sync::Mutex<Option<ksni::Handle<AgentGateLinuxTray>>>,
+    > = std::sync::OnceLock::new();
+
     pub fn install() {
         crate::ssh_relay::global_tokio_runtime().spawn(async {
             if let Ok(handle) = AgentGateLinuxTray.spawn().await {
-                std::mem::forget(handle);
+                let slot = LINUX_TRAY_HANDLE.get_or_init(|| std::sync::Mutex::new(None));
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(handle);
+                }
             }
         });
+    }
+
+    pub fn cleanup() {
+        if let Some(slot) = LINUX_TRAY_HANDLE.get()
+            && let Ok(mut guard) = slot.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.shutdown();
+        }
     }
 
     pub fn set_visible(visible: bool) {
         let pid = std::process::id().to_string();
         let action = if visible { "windowmap" } else { "windowunmap" };
-        if let Err(err) = std::process::Command::new("xdotool")
-            .args(["search", "--pid", &pid, action, "%@"])
-            .status()
-        {
-            log::debug!(
-                "Linux xdotool 窗口切换未生效（Wayland 会话由 GPUI 内部窗口激活接管）: {}",
-                err
-            );
-        }
+        // 放入后台线程执行外部 xdotool，避免 X11 Display 响应迟缓时阻塞 GPUI 主线程（修复 [LOW-02]）
+        let _ = std::thread::Builder::new()
+            .name("agentgate-linux-xdotool".into())
+            .spawn(move || {
+                if let Err(err) = std::process::Command::new("xdotool")
+                    .args(["search", "--pid", &pid, action, "%@"])
+                    .status()
+                {
+                    log::debug!(
+                        "Linux xdotool 窗口切换未生效（Wayland 会话由 GPUI 内部窗口激活接管）: {}",
+                        err
+                    );
+                }
+            });
     }
 }
 
@@ -1310,8 +1515,8 @@ mod tests {
         // 1. 验证 36x36 (@2x Retina) 菜单栏图标包含透明背景与非空双弧前景
         let rgba = generate_template_icon_rgba(36, [255, 255, 255]);
         assert_eq!(rgba.len(), 36 * 36 * 4);
-        let opaque_pixels = rgba.chunks_exact(4).filter(|px| px[3] > 180).count();
-        let transparent_pixels = rgba.chunks_exact(4).filter(|px| px[3] == 0).count();
+        let opaque_pixels = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] > 180).count();
+        let transparent_pixels = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] == 0).count();
         assert!(opaque_pixels > 150, "icon foreground pixels too few");
         assert!(transparent_pixels > 400, "icon background should be transparent");
 
@@ -1319,9 +1524,11 @@ mod tests {
         let png = generate_template_icon_png(36, [0, 0, 0]);
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // 3. 验证托盘命令通道收发正常
+        // 3. 验证托盘命令通道收发正常（含 OpenAbout）
         send_tray_command(TrayCommand::ToggleWindow);
         assert_eq!(poll_tray_command(), Some(TrayCommand::ToggleWindow));
+        send_tray_command(TrayCommand::OpenAbout);
+        assert_eq!(poll_tray_command(), Some(TrayCommand::OpenAbout));
 
         // 4. 验证导出高清图标设计预览图
         let tmp = tempfile::tempdir().expect("tempdir");
