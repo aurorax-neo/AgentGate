@@ -129,12 +129,14 @@ jobs:
           RAW_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
-          if ! [[ "$RAW_TAG" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?|main|)$ ]]; then
+          if [ -n "$RAW_TAG" ] && ! [[ "$RAW_TAG" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?|main)$ ]]; then
             echo "::error::Invalid tag input: $RAW_TAG"
             exit 1
           fi
           TAG_NAME="$RAW_TAG"
-          [ "$TAG_NAME" = "" ] || [ "$TAG_NAME" = "main" ] && TAG_NAME="dev"
+          if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
+            TAG_NAME="dev"
+          fi
           VER="${TAG_NAME#v}"
           PKG_NAME="AgentGate_${TAG_NAME}_${{ matrix.target }}"
           ROOT_DIR="$(pwd)"
@@ -186,10 +188,13 @@ jobs:
 
             MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe"
             if [ ! -x "$MAKENSIS" ]; then
-              echo "::error::Preinstalled NSIS compiler not found at $MAKENSIS (refusing unverified dynamic package install)"
+              choco install nsis --version=3.13.0 -y --no-progress
+            fi
+            if [ ! -x "$MAKENSIS" ]; then
+              echo "::error::NSIS compiler not found at $MAKENSIS after pinned install"
               exit 1
             fi
-            "$MAKENSIS" assets/installer.nsi
+            MSYS_NO_PATHCONV=1 "$MAKENSIS" /INPUTCHARSET UTF8 assets/installer.nsi
             mv assets/AgentGate-setup.exe "${ROOT_DIR}/release-packages/${PKG_NAME}-setup.exe"
 
             cd release-pkg
