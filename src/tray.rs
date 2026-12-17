@@ -1284,7 +1284,12 @@ mod windows_tray {
             let size = 32u32;
             let rgba = generate_template_icon_rgba(size, [245, 250, 255]);
             let mut bgra = vec![0u8; rgba.len()];
-            for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+            for (dst, src) in bgra
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgba.as_chunks::<4>().0.iter())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -1413,7 +1418,7 @@ mod linux_tray {
             let size = 32u32;
             let rgba = generate_template_icon_rgba(size, [245, 250, 255]);
             let mut argb = Vec::with_capacity(rgba.len());
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 argb.push(px[3]);
                 argb.push(px[0]);
                 argb.push(px[1]);
@@ -1482,7 +1487,9 @@ mod linux_tray {
             && let Ok(mut guard) = slot.lock()
             && let Some(handle) = guard.take()
         {
-            let _ = handle.shutdown();
+            crate::ssh_relay::global_tokio_runtime().spawn(async move {
+                let _ = handle.shutdown().await;
+            });
         }
     }
 

@@ -313,6 +313,32 @@ fn assert_process_has_zero_listening_ports(pid: u32) {
             }
         }
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        let pid_str = pid.to_string();
+        if let Ok(out) = Command::new("netstat").args(["-ano"]).output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.last().copied() == Some(pid_str.as_str())
+                    && ((cols.first().copied() == Some("TCP")
+                        && cols.get(3).copied() == Some("LISTENING"))
+                        || cols.first().copied() == Some("UDP"))
+                {
+                    panic!(
+                        "agent-gate mcp process must not bind any listening TCP/UDP port on Windows, found:\n{}",
+                        line
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = pid;
+    }
 }
 
 fn rpc_roundtrip(stdin: &mut impl Write, stdout: &mut impl BufRead, req: Value) -> Value {
